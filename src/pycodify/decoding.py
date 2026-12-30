@@ -14,7 +14,7 @@ import sys
 import types
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import fields, is_dataclass
-from enum import EnumType
+from enum import EnumMeta as EnumType
 from functools import singledispatch
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Annotated, Union, cast, get_args, get_origin, get_type_hints
