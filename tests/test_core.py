@@ -1,8 +1,9 @@
 """Tests for pycodify.core module."""
 
-import pytest
 from dataclasses import dataclass, field
 from enum import Enum
+
+import pytest
 
 from pycodify import (
     Assignment,
@@ -12,6 +13,7 @@ from pycodify import (
 
 class Color(Enum):
     """Test enum."""
+
     RED = "red"
     GREEN = "green"
     BLUE = "blue"
@@ -20,6 +22,7 @@ class Color(Enum):
 @dataclass
 class SimpleConfig:
     """Simple test configuration."""
+
     name: str = "default"
     value: int = 42
     enabled: bool = True
@@ -63,7 +66,7 @@ class TestBasicGeneration:
         config = SimpleConfig(name="test", value=100)
         assignment = Assignment("config", config)
         source = generate_python_source(assignment, clean_mode=False)
-        
+
         assert "config = " in source
         assert "SimpleConfig" in source
         assert "name=" in source
@@ -74,7 +77,7 @@ class TestBasicGeneration:
         config = SimpleConfig()  # All defaults
         assignment = Assignment("config", config)
         source = generate_python_source(assignment, clean_mode=True)
-        
+
         # Clean mode should omit fields matching defaults
         assert "config = " in source
         assert "SimpleConfig" in source
@@ -84,7 +87,7 @@ class TestBasicGeneration:
         config = SimpleConfig(name="enum_test")
         assignment = Assignment("config", config)
         source = generate_python_source(assignment, clean_mode=False)
-        
+
         assert "SimpleConfig" in source
         assert "enum_test" in source
 
@@ -93,7 +96,7 @@ class TestBasicGeneration:
         config = SimpleConfig()
         assignment = Assignment("config", config)
         source = generate_python_source(assignment, clean_mode=False)
-        
+
         # Should include import for SimpleConfig
         assert "from" in source or "import" in source or "SimpleConfig" in source
 
@@ -102,7 +105,7 @@ class TestBasicGeneration:
         config = SimpleConfig(name="executable", value=99)
         assignment = Assignment("config", config)
         source = generate_python_source(assignment, clean_mode=False)
-        
+
         # Should be able to exec the source
         namespace = {}
         try:
@@ -122,6 +125,46 @@ class TestImportCollisions:
         config = SimpleConfig()
         assignment = Assignment("config", config)
         source = generate_python_source(assignment, clean_mode=False)
-        
+
         assert source is not None
         assert len(source) > 0
+
+
+def test_discover_type_symbols_isolates_builtin_subclasses_classvars_and_pep649_errors() -> None:
+    from dataclasses import dataclass, field
+    from typing import ClassVar
+
+    from pycodify.decoding import discover_type_symbols
+
+    class _UnrelatedStrSubclass(str):
+        pass
+
+    class _BrokenPep649Init:
+        def __init__(self, x: int) -> None:
+            self.x = x
+
+    def _broken_annotate(_format: int) -> dict[str, object]:
+        raise TypeError("'function' object is not subscriptable")
+
+    if hasattr(_BrokenPep649Init.__init__, "__annotate__"):
+        _BrokenPep649Init.__init__.__annotate__ = _broken_annotate  # type: ignore[attr-defined]
+
+    class _UnrelatedStrWithBrokenInit(str):
+        def __init__(self, x: _BrokenPep649Init) -> None:  # type: ignore[misc]
+            super().__init__()
+
+    @dataclass(frozen=True)
+    class _SampleConfig:
+        declared_name: ClassVar[str] = "sample"
+        label: str = "ok"
+        count: int = 3
+        _cache: _BrokenPep649Init | None = field(default=None, init=False, repr=False)
+
+    syms = discover_type_symbols((_SampleConfig,))
+    assert "_SampleConfig" in syms
+    assert "_UnrelatedStrSubclass" not in syms
+    assert "_UnrelatedStrWithBrokenInit" not in syms
+    assert "_BrokenPep649Init" not in syms
+
+    syms_broken = discover_type_symbols((_BrokenPep649Init,))
+    assert "_BrokenPep649Init" in syms_broken

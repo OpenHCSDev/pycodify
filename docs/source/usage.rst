@@ -65,3 +65,5 @@ A type whose Python representation is a factory or registry call rather than its
            return SourceFragment(f"{lookup.code}({self.key!r})", lookup.imports)
 
    rendered = generate_python_source(Assignment("entry", RegistryLookup("alpha")))
+
+Type discovery inspects ``init=True`` dataclass fields, ignores ``ClassVar`` declarations, and does not walk ``builtins`` runtime subclasses.

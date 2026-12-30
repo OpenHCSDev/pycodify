@@ -17,7 +17,7 @@ from enum import EnumMeta as EnumType
 from functools import singledispatch
 from operator import attrgetter
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
-from typing import Annotated, Union, get_args, get_origin, get_type_hints
+from typing import Annotated, ClassVar, Union, get_args, get_origin, get_type_hints
 
 _SAFE_BUILTIN_CONSTRUCTORS: dict[str, Callable[..., object]] = {
     "Path": Path,
@@ -87,6 +87,8 @@ def _iter_live_subclasses(base: type) -> Iterable[type]:
 
 def _walk_generic_type(tp: object, walk: Callable[[object], None]) -> bool:
     origin = get_origin(tp)
+    if origin is ClassVar:
+        return True
     if origin is Annotated:
         args = get_args(tp)
         if args:
@@ -120,16 +122,16 @@ def _(tp: EnumType, symbols: dict[str, object], walk: Callable[[object], None]) 
     symbols[tp.__name__] = tp
 
 
-_EXCLUDED_ROOT_TYPES: frozenset[type] = frozenset({object, type(None), type})
-
-
 def _walk_callable_hints(fn: object, walk: Callable[[object], None]) -> None:
     if not inspect.isfunction(fn):
         return
     try:
         init_hints: Mapping[str, object] = get_type_hints(fn, include_extras=True)
-    except (NameError, TypeError):
-        init_hints = fn.__annotations__
+    except (NameError, TypeError, AttributeError, ValueError):
+        try:
+            init_hints = fn.__annotations__
+        except (NameError, TypeError, AttributeError, ValueError):
+            return
     for param_name, param_tp in init_hints.items():
         if param_name != "return":
             walk(param_tp)
@@ -139,17 +141,19 @@ def _walk_callable_hints(fn: object, walk: Callable[[object], None]) -> None:
 def _(tp: type, symbols: dict[str, object], walk: Callable[[object], None]) -> None:
     if _walk_generic_type(tp, walk):
         return
-    if tp in _EXCLUDED_ROOT_TYPES or issubclass(tp, BaseException):
+    if tp.__module__ == "builtins" or issubclass(tp, BaseException):
         return
     if is_dataclass(tp):
         symbols[tp.__name__] = tp
+        init_fields = tuple(f for f in fields(tp) if f.init)
         try:
             hints = get_type_hints(tp, include_extras=True)
-        except Exception:
-            hints = {f.name: f.type for f in fields(tp)}
-        for field_tp in hints.values():
-            walk(field_tp)
-    elif tp.__module__ != "builtins":
+        except (NameError, TypeError, AttributeError, ValueError):
+            hints = {f.name: f.type for f in init_fields}
+        for f in init_fields:
+            if f.name in hints:
+                walk(hints[f.name])
+    else:
         if not inspect.isabstract(tp):
             symbols[tp.__name__] = tp
         _walk_callable_hints(tp.__dict__.get("__init__"), walk)

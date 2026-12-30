@@ -7,7 +7,7 @@
       {
         "path": "src/pycodify/__init__.py",
         "role": "Public package exports and version declaration.",
-        "sha256": "4297d49acf9a6ed59a3b1c173614ebec106dbf63fc565b871229665717924770"
+        "sha256": "91242d3c61b5e7554889ad70fdbb9300943410abc408bc6bf031b2c43aa0a1c7"
       }
     ],
     "diataxis": "tutorial",
@@ -51,14 +51,14 @@
       {
         "path": "src/pycodify/decoding.py",
         "role": "Zero-exec static AST assignment parser and whitelist validator.",
-        "sha256": "6c0044f85546ed48ecec8e577ddb288276aea8995519418604087e74cd67acfc"
+        "sha256": "56e44addeaee04cb64ac4d9d75bde45f1d61432745c0020fff1ffed69608b5ae"
       }
     ],
     "diataxis": "how-to",
     "disposition": "keep",
     "findings": [],
     "path": "docs/source/usage.rst",
-    "source_sha256": "cc0cd0726c1e2bd3c5302b3707a53f6c269785abd80258f4a6216387a49bb10a",
+    "source_sha256": "3489f7f93cac81f3d21238a6e3b9a99ef1a4293a7dfa2299dcb05a20332fb2bd",
     "user_need": "Select clean vs explicit mode, decode source statically, and spell custom literals.",
     "validation": [
       "release-ops validate-docs",
