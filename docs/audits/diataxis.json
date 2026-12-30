@@ -1,0 +1,112 @@
+[
+  {
+    "audience": [
+      "Python developers"
+    ],
+    "authority": [
+      {
+        "path": "src/pycodify/__init__.py",
+        "role": "Public package exports and version declaration.",
+        "sha256": "4297d49acf9a6ed59a3b1c173614ebec106dbf63fc565b871229665717924770"
+      }
+    ],
+    "diataxis": "tutorial",
+    "disposition": "keep",
+    "findings": [],
+    "path": "README.md",
+    "source_sha256": "f32db990f5e1feb01ee3d7adbe1195fd691c8964acd789759901d00170cecf7e",
+    "user_need": "Install pycodify and serialize a dataclass to executable Python source.",
+    "validation": [
+      "release-ops validate-docs",
+      "release-ops build-docs"
+    ]
+  },
+  {
+    "audience": [
+      "New pycodify users"
+    ],
+    "authority": [
+      {
+        "path": "src/pycodify/documents.py",
+        "role": "SourceDocument round-trip constructor and static parser entrypoint.",
+        "sha256": "d50863b15994449acec2f0bcf522d2742b8fb0b844e82b92b2038b4942b666f3"
+      }
+    ],
+    "diataxis": "tutorial",
+    "disposition": "keep",
+    "findings": [],
+    "path": "docs/source/index.rst",
+    "source_sha256": "5a08182090d7b00e785be9ee98db4b52d2cb6f21efdaeb4b06100e254193bd99",
+    "user_need": "Run a complete Python source round-trip with Assignment, generate_python_source, and SourceDocument.",
+    "validation": [
+      "release-ops validate-docs",
+      "release-ops build-docs"
+    ]
+  },
+  {
+    "audience": [
+      "Application authors"
+    ],
+    "authority": [
+      {
+        "path": "src/pycodify/decoding.py",
+        "role": "Zero-exec static AST assignment parser and whitelist validator.",
+        "sha256": "6c0044f85546ed48ecec8e577ddb288276aea8995519418604087e74cd67acfc"
+      }
+    ],
+    "diataxis": "how-to",
+    "disposition": "keep",
+    "findings": [],
+    "path": "docs/source/usage.rst",
+    "source_sha256": "cc0cd0726c1e2bd3c5302b3707a53f6c269785abd80258f4a6216387a49bb10a",
+    "user_need": "Select clean vs explicit mode, decode source statically, and spell custom literals.",
+    "validation": [
+      "release-ops validate-docs",
+      "release-ops build-docs"
+    ]
+  },
+  {
+    "audience": [
+      "Library maintainers"
+    ],
+    "authority": [
+      {
+        "path": "src/pycodify/imports.py",
+        "role": "Deterministic import sorting and collision alias derivation.",
+        "sha256": "40e39c0f288b2c5fd2fc654659e02d139f7e2d72c434e8a2ff10875c4f75d2fd"
+      }
+    ],
+    "diataxis": "explanation",
+    "disposition": "keep",
+    "findings": [],
+    "path": "docs/source/architecture.rst",
+    "source_sha256": "9c7af7eb37b410de22bc6fd0cf19db8f382e5e7ae5bd5af7902b7096921e6c03",
+    "user_need": "Understand path factoring, two-pass collision aliasing, and static AST decoding.",
+    "validation": [
+      "release-ops validate-docs",
+      "release-ops build-docs"
+    ]
+  },
+  {
+    "audience": [
+      "Library consumers"
+    ],
+    "authority": [
+      {
+        "path": "src/pycodify/core.py",
+        "role": "Core Assignment, FormatContext, SourceFormatter, and generate_python_source implementations.",
+        "sha256": "f5ae16c3bc62d2b2dc24f2701fb7fa936c6dd64fc602d3e64aabc8a38730ef18"
+      }
+    ],
+    "diataxis": "reference",
+    "disposition": "keep",
+    "findings": [],
+    "path": "docs/source/api.rst",
+    "source_sha256": "ba18faa258db3694383347b6086cfa3918caabfcc1376b3fefad95199dbfab22",
+    "user_need": "Look up FormatContext fields, SourceFormatter subclasses, and public pycodify symbols.",
+    "validation": [
+      "release-ops validate-docs",
+      "release-ops build-docs"
+    ]
+  }
+]
