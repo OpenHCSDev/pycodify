@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pycodify"
-version = "0.2.1"
+version = "0.2.2"
 description = "Python source code as a serialization format with automatic import resolution"
 authors = [{name = "Tristan Simas", email = "tristan.simas@mail.mcgill.ca"}]
 license = {text = "MIT"}
@@ -70,3 +70,19 @@ python_version = "3.10"
 warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = true
+
+[tool.release-ops.test-slop]
+strict_by_default = true
+
+[tool.release-ops.docs]
+doc_root = "docs/source"
+audit_root = "docs/audits"
+require_audit = true
+require_quadrants = true
+project_title = "pycodify"
+
+[tool.release-ops.website]
+display_title = "pycodify"
+tagline = "Deterministic Python source serialization and zero-exec static AST decoding with automatic import collision resolution."
+docs_url = "https://openhcsdev.github.io/pycodify/"
+github_repo = "OpenHCSDev/pycodify"
