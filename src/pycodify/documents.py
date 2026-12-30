@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import MISSING, Field, fields
-from typing import Any, TypeVar
+from typing import TypeVar, get_type_hints
 
 from .core import Assignment, BlankLine, CodeBlock, generate_python_source
+from .decoding import _build_constructor_symbol_map, discover_type_symbols, parse_python_assignments
 
 DocumentT = TypeVar("DocumentT", bound="SourceDocument")
 
@@ -15,16 +16,14 @@ class SourceDocument:
     """A dataclass whose constructor fields are a module's public assignments.
 
     Each ``init=True`` field is written as one module-level assignment named
-    after the field, in declaration order, and read back by that name. The
-    field declaration is the only place the name is spelled. A field with a
-    default may be absent from a loaded module; a field without one must be
-    assigned. ``init=False`` fields are not part of the saved module.
+    after the field, in declaration order, and read back statically by that name
+    without ``exec``. The field declaration is the only place the name is spelled.
     """
 
     __slots__ = ()
 
     @classmethod
-    def assignment_fields(cls) -> tuple[Field[Any], ...]:
+    def assignment_fields(cls) -> tuple[Field[object], ...]:
         """Return the fields saved as assignments, in declaration order."""
         return tuple(field for field in fields(cls) if field.init)  # type: ignore[arg-type]
 
@@ -34,8 +33,11 @@ class SourceDocument:
         return tuple(field.name for field in cls.assignment_fields())
 
     @classmethod
-    def from_namespace(cls: type[DocumentT], namespace: Mapping[str, object]) -> DocumentT:
-        """Build the document from the names an executed module defines."""
+    def from_namespace(
+        cls: type[DocumentT],
+        namespace: Mapping[str, object],
+    ) -> DocumentT:
+        """Instantiate the document from an already-decoded module namespace."""
         values: dict[str, object] = {}
         for field in cls.assignment_fields():
             if field.name in namespace:
@@ -45,10 +47,26 @@ class SourceDocument:
         return cls(**values)
 
     @classmethod
-    def from_source(cls: type[DocumentT], source: str) -> DocumentT:
-        """Execute Python source and build the document from its assignments."""
-        namespace: dict[str, object] = {}
-        exec(compile(source, f"<{cls.__name__}>", "exec"), namespace)  # noqa: S102
+    def approved_source_symbols(cls) -> Mapping[str, Callable[..., object]]:
+        """Return pure domain callables explicitly approved for static AST decoding on ``cls``."""
+        return {}
+
+    @classmethod
+    def from_source(
+        cls: type[DocumentT],
+        source: str,
+        *,
+        extra_constructors: Mapping[str, Callable[..., object]] | Iterable[object] = (),
+    ) -> DocumentT:
+        """Decode Python source statically from AST without ``exec`` or arbitrary imports."""
+        try:
+            hints = get_type_hints(cls, include_extras=True)
+        except Exception:
+            hints = {f.name: f.type for f in cls.assignment_fields()}
+        symbol_map = discover_type_symbols([cls, *hints.values()])
+        symbol_map.update(cls.approved_source_symbols())
+        symbol_map.update(_build_constructor_symbol_map(extra_constructors))
+        namespace = parse_python_assignments(source, constructors=symbol_map)
         return cls.from_namespace(namespace)
 
     def body(self) -> CodeBlock:
