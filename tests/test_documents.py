@@ -81,15 +81,16 @@ class WorkflowDoc(SourceDocument):
 
 
 def test_from_source_decodes_polymorphic_subclasses_paths_and_enums_without_exec() -> None:
+    campaign = Path(Path.cwd().anchor) / "data" / "campaign"
     doc = WorkflowDoc(
         policy=ExactBnbPolicy(max_anchors=36, rmsd_cutoff=1.5),
         policies=(GreedyPolicy(beam_width=16), ExactBnbPolicy(max_anchors=20)),
         mode=StepMode.FAST,
-        data_dir=Path("/data/campaign/input_1"),
-        out_dir=Path("/data/campaign/output_1"),
+        data_dir=campaign / "input_1",
+        out_dir=campaign / "output_1",
     )
     src = doc.to_source(clean_mode=True)
-    assert "path_root = Path('/data/campaign')" in src
+    assert f"path_root = Path({str(campaign)!r})" in src
     decoded = WorkflowDoc.from_source(src)
     assert decoded == doc
 

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import ast
 import inspect
-import os
 import sys
 import types
 from collections.abc import Callable, Iterable, Mapping
@@ -17,7 +16,7 @@ from dataclasses import fields, is_dataclass
 from enum import EnumMeta as EnumType
 from functools import singledispatch
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Annotated, Union, cast, get_args, get_origin, get_type_hints
+from typing import Annotated, Union, get_args, get_origin, get_type_hints
 
 _SAFE_BUILTIN_CONSTRUCTORS: dict[str, Callable[..., object]] = {
     "Path": Path,
@@ -50,7 +49,10 @@ def _lookup_qualname(module_name: str, qualname: str) -> object:
 
 
 def _same_class_slot_target(left: type, right: type) -> bool:
-    return left is not right and (left.__module__, left.__qualname__) == (right.__module__, right.__qualname__)
+    return left is not right and (left.__module__, left.__qualname__) == (
+        right.__module__,
+        right.__qualname__,
+    )
 
 
 def _is_ghost_subclass(subclass: type, siblings: list[type], root_base: type) -> bool:
@@ -60,7 +62,10 @@ def _is_ghost_subclass(subclass: type, siblings: list[type], root_base: type) ->
             return True
     if "__slots__" in subclass.__dict__:
         return False
-    return any("__slots__" in other.__dict__ and _same_class_slot_target(other, subclass) for other in siblings)
+    return any(
+        "__slots__" in other.__dict__ and _same_class_slot_target(other, subclass)
+        for other in siblings
+    )
 
 
 def _iter_live_subclasses(base: type) -> Iterable[type]:
@@ -79,17 +84,26 @@ def _iter_live_subclasses(base: type) -> Iterable[type]:
             yield sub
 
 
-@singledispatch
-def _register_type_entry(tp: object, symbols: dict[str, object], walk: Callable[[object], None]) -> None:
+def _walk_generic_type(tp: object, walk: Callable[[object], None]) -> bool:
     origin = get_origin(tp)
     if origin is Annotated:
         args = get_args(tp)
         if args:
             walk(args[0])
-        return
+        return True
     if bool(origin) or origin is Union:
         for arg in get_args(tp):
             walk(arg)
+        return True
+    return False
+
+
+@singledispatch
+def _register_type_entry(
+    tp: object, symbols: dict[str, object], walk: Callable[[object], None]
+) -> None:
+    del symbols
+    _walk_generic_type(tp, walk)
 
 
 @_register_type_entry.register(types.UnionType)
@@ -122,6 +136,8 @@ def _walk_callable_hints(fn: object, walk: Callable[[object], None]) -> None:
 
 @_register_type_entry.register(type)
 def _(tp: type, symbols: dict[str, object], walk: Callable[[object], None]) -> None:
+    if _walk_generic_type(tp, walk):
+        return
     if tp in _EXCLUDED_ROOT_TYPES or issubclass(tp, BaseException):
         return
     if is_dataclass(tp):
@@ -141,7 +157,7 @@ def _(tp: type, symbols: dict[str, object], walk: Callable[[object], None]) -> N
 
 
 def discover_type_symbols(root_types: Iterable[object]) -> dict[str, object]:
-    """Recursively discover constructible classes and ``Enum`` types reachable from ``root_types``."""
+    """Recursively discover constructible classes and ``Enum`` types from ``root_types``."""
     symbols: dict[str, object] = dict(_SAFE_BUILTIN_CONSTRUCTORS)
     visited: set[object] = set()
 
@@ -205,7 +221,9 @@ def _join_path_operand(left: object, right: object) -> object:
 
 @singledispatch
 def _fspath_segment(right: object) -> str:
-    raise StaticDecodeError(f"Path '/' segment must be str or PurePath, got {type(right).__name__}.")
+    raise StaticDecodeError(
+        f"Path '/' segment must be str or PurePath, got {type(right).__name__}."
+    )
 
 
 @_fspath_segment.register(str)
@@ -254,7 +272,9 @@ def _(op: ast.Add, left: object, right: object) -> object:
 @singledispatch
 def _resolve_enum_attribute(owner: object, attr: str) -> object:
     del owner
-    raise StaticDecodeError(f"Attribute access is only permitted on admitted Enum classes, got {attr!r}.")
+    raise StaticDecodeError(
+        f"Attribute access is only permitted on admitted Enum classes, got {attr!r}."
+    )
 
 
 @_resolve_enum_attribute.register(EnumType)
@@ -279,7 +299,9 @@ class _TargetIdentifierVisitor(ast.NodeVisitor):
         return node.id
 
     def generic_visit(self, node: ast.AST) -> str:
-        raise StaticDecodeError(f"Only simple module variable assignments are supported, got {type(node).__name__}.")
+        raise StaticDecodeError(
+            f"Only simple module variable assignments are supported, got {type(node).__name__}."
+        )
 
 
 class _CallTargetResolver(ast.NodeVisitor):
@@ -306,13 +328,17 @@ class _CallTargetResolver(ast.NodeVisitor):
 
 
 @singledispatch
-def _expand_call_argument(arg: ast.expr, visit_fn: Callable[[ast.AST], object], out: list[object]) -> None:
+def _expand_call_argument(
+    arg: ast.expr, visit_fn: Callable[[ast.AST], object], out: list[object]
+) -> None:
     out.append(visit_fn(arg))
 
 
 @singledispatch
 def _star_sequence(val: object) -> Iterable[object]:
-    raise StaticDecodeError(f"Starred argument requires a sequence/set container, got {type(val).__name__}.")
+    raise StaticDecodeError(
+        f"Starred argument requires a sequence/set container, got {type(val).__name__}."
+    )
 
 
 @_star_sequence.register(tuple)
@@ -385,13 +411,17 @@ class _StaticAstModuleDecoder(ast.NodeVisitor):
         return dict(self.bindings)
 
     def generic_visit(self, node: ast.AST) -> object:
-        raise StaticDecodeError(f"Unsupported AST construct in static source document: {type(node).__name__}")
+        raise StaticDecodeError(
+            f"Unsupported AST construct in static source document: {type(node).__name__}"
+        )
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         module = node.module or ""
         for alias in node.names:
             if alias.name == "*":
-                raise StaticDecodeError("Wildcard imports are forbidden in static source documents.")
+                raise StaticDecodeError(
+                    "Wildcard imports are forbidden in static source documents."
+                )
             local = alias.asname or alias.name
             if (module, alias.name) in self._qualified:
                 self._aliases[local] = self._qualified[(module, alias.name)]
@@ -426,7 +456,9 @@ class _StaticAstModuleDecoder(ast.NodeVisitor):
         for scope in (self.bindings, self._aliases, self._symbols):
             if node.id in scope:
                 return scope[node.id]
-        raise StaticDecodeError(f"Unapproved or unbound identifier in static source document: {node.id!r}")
+        raise StaticDecodeError(
+            f"Unapproved or unbound identifier in static source document: {node.id!r}"
+        )
 
     def visit_Tuple(self, node: ast.Tuple) -> tuple[object, ...]:
         return tuple(self.visit(elt) for elt in node.elts)
