@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from abc import ABC
 from dataclasses import dataclass, field
+from enum import Enum
+from pathlib import Path
 
 import pytest
 
-from pycodify import SourceDocument
+from pycodify import SourceDocument, StaticDecodeError, parse_python_assignments
 
 
 @dataclass(frozen=True)
@@ -43,12 +46,6 @@ def test_absent_required_field_is_an_error() -> None:
 
 def test_names_outside_the_declaration_are_ignored() -> None:
     assert Recipe.from_namespace({"title": "tea", "other": 1}) == Recipe(title="tea")
-
-
-from abc import ABC
-from enum import Enum
-from pathlib import Path
-from pycodify import StaticDecodeError, parse_python_assignments
 
 
 class StepMode(Enum):
