@@ -100,3 +100,75 @@ def test_from_source_rejects_arbitrary_code_execution() -> None:
         WorkflowDoc.from_source("__import__('os').system('echo pwned')\n")
     with pytest.raises(StaticDecodeError):
         parse_python_assignments("x = eval('1+1')\n")
+
+
+class _ImageLoader:
+    @classmethod
+    def from_csv(cls, path: str, *, bs: int = 8) -> tuple[str, str, int]:
+        return ("image", path, bs)
+
+
+class _TabularLoader:
+    @classmethod
+    def from_csv(cls, path: str, *, bs: int = 16) -> tuple[str, str, int]:
+        return ("tabular", path, bs)
+
+
+class _ScriptBuilder:
+    def __init__(self, loader: tuple[str, str, int]) -> None:
+        self.loader = loader
+        self.epochs = 0
+        self.tta_views = 0
+
+    def fine_tune(self, epochs: int) -> None:
+        self.epochs = epochs
+
+    def tta(self, *, n: int = 4) -> tuple[str, int]:
+        self.tta_views = n
+        return ("preds", n)
+
+
+def test_owner_qualified_methods_tuple_unpacking_expr_calls_and_scoped_wildcards() -> None:
+    src = """
+from demo.vision import *
+img_dls = ImageLoader.from_csv("planet.csv", bs=12)
+tab_dls = TabularLoader.from_csv("credit.csv", bs=32)
+learn = ScriptBuilder(img_dls)
+learn.fine_tune(3)
+preds, n_views = learn.tta(n=5)
+"""
+    ns = parse_python_assignments(
+        src,
+        constructors={"TabularLoader": _TabularLoader},
+        wildcard_modules={
+            "demo.vision": {
+                "ImageLoader": _ImageLoader,
+                "ScriptBuilder": _ScriptBuilder,
+            }
+        },
+    )
+    assert ns["img_dls"] == ("image", "planet.csv", 12)
+    assert ns["tab_dls"] == ("tabular", "credit.csv", 32)
+    learn = ns["learn"]
+    assert isinstance(learn, _ScriptBuilder)
+    assert learn.epochs == 3
+    assert learn.tta_views == 5
+    assert (ns["preds"], ns["n_views"]) == ("preds", 5)
+
+
+def test_owner_qualified_decoder_blocks_builtin_path_and_private_methods() -> None:
+    with pytest.raises(StaticDecodeError):
+        parse_python_assignments("from demo.unapproved import *\n")
+    with pytest.raises(StaticDecodeError):
+        parse_python_assignments("Path('x').unlink()\n")
+    with pytest.raises(StaticDecodeError):
+        parse_python_assignments("items = [1]\nitems.append(2)\n")
+    with pytest.raises(StaticDecodeError):
+        parse_python_assignments(
+            "x = ExactBnbPolicy().__init__\n",
+            constructors={"ExactBnbPolicy": ExactBnbPolicy},
+        )
+    with pytest.raises(StaticDecodeError):
+        parse_python_assignments("a, b = (1, 2, 3)\n")
+    with pytest.raises(StaticDecodeError):
+        parse_python_assignments("1 + 1\n")

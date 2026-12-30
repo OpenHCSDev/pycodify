@@ -15,7 +15,8 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import fields, is_dataclass
 from enum import EnumMeta as EnumType
 from functools import singledispatch
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from operator import attrgetter
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Annotated, Union, get_args, get_origin, get_type_hints
 
 _SAFE_BUILTIN_CONSTRUCTORS: dict[str, Callable[..., object]] = {
@@ -292,39 +293,147 @@ def _(owner: type, attr: str) -> object:
     )
 
 
-class _TargetIdentifierVisitor(ast.NodeVisitor):
-    """Extract simple ``ast.Name`` assignment target identifiers via ``NodeVisitor``."""
+_EMPTY_WILDCARD_MODULES: Mapping[str, Mapping[str, object]] = types.MappingProxyType({})
 
-    def visit_Name(self, node: ast.Name) -> str:
-        return node.id
+_DISALLOWED_METHOD_OWNER_TYPES: tuple[type, ...] = (
+    PurePath,
+    str,
+    bytes,
+    int,
+    float,
+    tuple,
+    list,
+    set,
+    frozenset,
+    dict,
+    slice,
+    types.ModuleType,
+)
 
-    def generic_visit(self, node: ast.AST) -> str:
-        raise StaticDecodeError(
-            f"Only simple module variable assignments are supported, got {type(node).__name__}."
-        )
+
+@singledispatch
+def _admitted_method_owner(owner: object) -> object:
+    return owner
+
+
+def _reject_builtin_method_owner(owner: object) -> object:
+    raise StaticDecodeError(f"Method calls on builtin or path value {owner!r} are forbidden.")
+
+
+for _disallowed_owner_cls in _DISALLOWED_METHOD_OWNER_TYPES:
+    _admitted_method_owner.register(_disallowed_owner_cls, _reject_builtin_method_owner)
+
+
+def _resolve_callable_member(owner: object, attr: str) -> Callable[..., object]:
+    if attr.startswith("_"):
+        raise StaticDecodeError(f"Private attribute call is forbidden: {attr!r}")
+    admitted = _admitted_method_owner(owner)
+    try:
+        member: object = attrgetter(attr)(admitted)
+    except AttributeError as exc:
+        raise StaticDecodeError(f"Unapproved attribute call: {attr!r}") from exc
+    if callable(member):
+        return member
+    raise StaticDecodeError(f"Attribute {attr!r} is not callable.")
+
+
+@singledispatch
+def _unpack_assignment_sequence(value: object) -> tuple[object, ...]:
+    raise StaticDecodeError(f"Cannot unpack non-sequence value {value!r} in static assignment.")
+
+
+@_unpack_assignment_sequence.register(tuple)
+def _(value: tuple[object, ...]) -> tuple[object, ...]:
+    return value
+
+
+@_unpack_assignment_sequence.register(list)
+def _(value: list[object]) -> tuple[object, ...]:
+    return tuple(value)
+
+
+class _TargetBinder(ast.NodeVisitor):
+    """Bind ``ast.Name`` or ``ast.Tuple`` / ``ast.List`` destructuring targets without ``exec``."""
+
+    def __init__(self, bindings: dict[str, object], value: object) -> None:
+        self._bindings = bindings
+        self._value = value
+
+    def _bind_sequence(self, elements: list[ast.expr]) -> None:
+        items = _unpack_assignment_sequence(self._value)
+        if len(items) != len(elements):
+            raise StaticDecodeError(
+                f"Assignment unpacking expected {len(elements)} values, got {len(items)}."
+            )
+        for elt, item in zip(elements, items):
+            _TargetBinder(self._bindings, item).visit(elt)
+
+    def visit_Name(self, node: ast.Name) -> None:
+        self._bindings[node.id] = self._value
+
+    def visit_Tuple(self, node: ast.Tuple) -> None:
+        self._bind_sequence(node.elts)
+
+    def visit_List(self, node: ast.List) -> None:
+        self._bind_sequence(node.elts)
+
+    def generic_visit(self, node: ast.AST) -> None:
+        raise StaticDecodeError("Only name or tuple/list unpacking assignments are supported.")
 
 
 class _CallTargetResolver(ast.NodeVisitor):
-    """Resolve ``ast.Name`` or ``ast.Attribute`` call targets without ``type(...) is`` switches."""
+    """Resolve ``ast.Name`` or owner-qualified ``ast.Attribute`` call targets."""
 
-    def __init__(self, aliases: Mapping[str, object], symbols: Mapping[str, object]) -> None:
+    def __init__(
+        self,
+        bindings: Mapping[str, object],
+        aliases: Mapping[str, object],
+        symbols: Mapping[str, object],
+        eval_expr: Callable[[ast.AST], object],
+    ) -> None:
+        self._bindings = bindings
         self._aliases = aliases
         self._symbols = symbols
+        self._eval_expr = eval_expr
 
     def visit_Name(self, node: ast.Name) -> Callable[..., object]:
-        target = self._aliases.get(node.id, self._symbols.get(node.id))
-        if callable(target):
-            return target
+        for scope in (self._bindings, self._aliases, self._symbols):
+            if node.id in scope:
+                target = scope[node.id]
+                if callable(target):
+                    return target
+                break
         raise StaticDecodeError(f"Unapproved constructor call: {node.id!r}")
 
     def visit_Attribute(self, node: ast.Attribute) -> Callable[..., object]:
-        target = self._symbols.get(node.attr)
-        if callable(target):
-            return target
-        raise StaticDecodeError(f"Unapproved attribute call: {node.attr!r}")
+        if node.attr.startswith("_"):
+            raise StaticDecodeError(f"Private attribute call is forbidden: {node.attr!r}")
+        try:
+            owner = self._eval_expr(node.value)
+        except StaticDecodeError:
+            target = self._symbols.get(node.attr)
+            if callable(target):
+                return target
+            raise StaticDecodeError(f"Unapproved attribute call: {node.attr!r}") from None
+        return _resolve_callable_member(owner, node.attr)
 
     def generic_visit(self, node: ast.AST) -> Callable[..., object]:
         raise StaticDecodeError(f"Unsupported call target: {type(node).__name__}")
+
+
+class _ExprStatementEvaluator(ast.NodeVisitor):
+    """Evaluate approved top-level ``ast.Call`` statements while rejecting arbitrary expressions."""
+
+    def __init__(self, eval_call: Callable[[ast.Call], object]) -> None:
+        self._eval_call = eval_call
+
+    def visit_Call(self, node: ast.Call) -> None:
+        self._eval_call(node)
+
+    def generic_visit(self, node: ast.AST) -> None:
+        raise StaticDecodeError(
+            "Only call expression statements are supported at module top level."
+        )
 
 
 @singledispatch
@@ -384,22 +493,31 @@ def _(value: Mapping[object, object], err_msg: str) -> Mapping[object, object]:
     return value
 
 
-_TARGET_VISITOR = _TargetIdentifierVisitor()
-
-
 class _StaticAstModuleDecoder(ast.NodeVisitor):
     """Deterministic ``ast.NodeVisitor`` evaluator with zero ``exec`` or dynamic ``import``."""
 
-    def __init__(self, symbols: Mapping[str, object]) -> None:
+    def __init__(
+        self,
+        symbols: Mapping[str, object],
+        *,
+        wildcard_modules: Mapping[str, Mapping[str, object]] = _EMPTY_WILDCARD_MODULES,
+    ) -> None:
         self._symbols: dict[str, object] = dict(_SAFE_BUILTIN_CONSTRUCTORS)
         self._symbols.update(symbols)
+        self._wildcard_modules = wildcard_modules
         self._qualified: dict[tuple[str, str], object] = {
             (getattr(sym, "__module__", ""), getattr(sym, "__name__", name)): sym
             for name, sym in self._symbols.items()
         }
         self._aliases: dict[str, object] = {}
         self.bindings: dict[str, object] = {}
-        self._call_resolver = _CallTargetResolver(self._aliases, self._symbols)
+        self._call_resolver = _CallTargetResolver(
+            self.bindings,
+            self._aliases,
+            self._symbols,
+            self.visit,
+        )
+        self._expr_evaluator = _ExprStatementEvaluator(self.visit_Call)
 
     def decode(self, source: str) -> dict[str, object]:
         tree = ast.parse(source)
@@ -417,13 +535,19 @@ class _StaticAstModuleDecoder(ast.NodeVisitor):
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         module = node.module or ""
+        module_exports = self._wildcard_modules.get(module)
         for alias in node.names:
             if alias.name == "*":
+                if module_exports:
+                    self._aliases.update(module_exports)
+                    continue
                 raise StaticDecodeError(
                     "Wildcard imports are forbidden in static source documents."
                 )
             local = alias.asname or alias.name
-            if (module, alias.name) in self._qualified:
+            if module_exports and alias.name in module_exports:
+                self._aliases[local] = module_exports[alias.name]
+            elif (module, alias.name) in self._qualified:
                 self._aliases[local] = self._qualified[(module, alias.name)]
             elif alias.name in self._symbols:
                 self._aliases[local] = self._symbols[alias.name]
@@ -437,14 +561,15 @@ class _StaticAstModuleDecoder(ast.NodeVisitor):
     def visit_Assign(self, node: ast.Assign) -> None:
         val = self.visit(node.value)
         for target_node in node.targets:
-            name: str = _TARGET_VISITOR.visit(target_node)
-            self.bindings[name] = val
+            _TargetBinder(self.bindings, val).visit(target_node)
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
-        name: str = _TARGET_VISITOR.visit(node.target)
         for val_node in (node.value,) if bool(node.value) else ():
             assert val_node
-            self.bindings[name] = self.visit(val_node)
+            _TargetBinder(self.bindings, self.visit(val_node)).visit(node.target)
+
+    def visit_Expr(self, node: ast.Expr) -> None:
+        self._expr_evaluator.visit(node.value)
 
     def visit_Pass(self, node: ast.Pass) -> None:
         del node
@@ -530,6 +655,10 @@ def parse_python_assignments(
     source: str,
     *,
     constructors: Mapping[str, Callable[..., object]] | Iterable[object] = (),
+    wildcard_modules: Mapping[str, Mapping[str, object]] = _EMPTY_WILDCARD_MODULES,
 ) -> dict[str, object]:
     """Statically parse top-level Python variable assignments without ``exec``."""
-    return _StaticAstModuleDecoder(_build_constructor_symbol_map(constructors)).decode(source)
+    return _StaticAstModuleDecoder(
+        _build_constructor_symbol_map(constructors),
+        wildcard_modules=wildcard_modules,
+    ).decode(source)
