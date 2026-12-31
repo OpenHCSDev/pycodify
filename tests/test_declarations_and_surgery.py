@@ -66,16 +66,7 @@ def test_class_and_function_declarations_with_import_resolution() -> None:
 
 
 def test_apply_line_span_edits_and_overlap_guard() -> None:
-    source = (
-        "class Alpha:\n"
-        "    x = 1\n"
-        "\n"
-        "class Beta:\n"
-        "    x = 1\n"
-        "\n"
-        "class Gamma(Beta):\n"
-        "    pass\n"
-    )
+    source = "class Alpha:\n    x = 1\n\nclass Beta:\n    x = 1\n\nclass Gamma(Beta):\n    pass\n"
     edited = apply_line_span_edits(
         source,
         [
@@ -147,3 +138,119 @@ def test_rewrite_module_import_paths_and_token_renames() -> None:
     assert "# OldItem in comment stays untouched" in renamed
     assert "LABEL = 'OldItem'" in renamed
     assert "item = UnifiedItem(other.OldItem)" in renamed
+
+
+def test_rename_module_symbol_respects_lexical_shadowing_and_dynamic_factories() -> None:
+    from pycodify import rename_module_symbol
+
+    src = """
+from other import OldWidget as LocalAlias
+from target_mod import OldWidget
+
+__all__ = ["OldWidget", "keep"]
+
+OldWidget = declare_record("OldWidget", __name__, (("x", int),))
+
+def use_global(a: OldWidget) -> OldWidget:
+    return OldWidget(a.x)
+
+def shadowed(OldWidget: int) -> int:
+    return OldWidget + 1
+
+def local_shadow() -> int:
+    OldWidget = 42
+    return OldWidget
+"""
+    out = rename_module_symbol(
+        src,
+        "OldWidget",
+        "NewWidget",
+        rewrite_import_from_modules=("target_mod",),
+    )
+    assert "from other import OldWidget as LocalAlias" in out
+    assert "from target_mod import NewWidget" in out
+    assert '__all__ = ["NewWidget", "keep"]' in out
+    assert 'NewWidget = declare_record("NewWidget", __name__, (("x", int),))' in out
+    assert "def use_global(a: NewWidget) -> NewWidget:" in out
+    assert "return NewWidget(a.x)" in out
+    assert "def shadowed(OldWidget: int) -> int:\n    return OldWidget + 1" in out
+    assert "OldWidget = 42\n    return OldWidget" in out
+
+
+def test_rename_member_references_and_remove_nominal_classes_batch() -> None:
+    from pycodify import remove_nominal_classes, rename_member_references
+
+    src = """
+class Alpha:
+    __slots__ = ("old_field",)
+
+    def old_method(self) -> int:
+        return self.old_field
+
+Beta, Gamma = declare_records(
+    __name__,
+    {
+        "Beta": ([("old_field", "int", 1)], {"_kw_only": True}),
+        "Gamma": ([("keep", "str", "''")], {"_kw_only": True}),
+    },
+)
+
+def caller(a: Alpha) -> Beta:
+    val = a.old_method()
+    return Beta(old_field=val)
+"""
+    renamed = rename_member_references(
+        src,
+        "old_field",
+        "new_field",
+        owner_classes=("Alpha", "Beta"),
+        keyword_callees=("Beta",),
+    )
+    renamed = rename_member_references(
+        renamed,
+        "old_method",
+        "new_method",
+        owner_classes=("Alpha",),
+    )
+    assert '__slots__ = ("new_field",)' in renamed
+    assert "def new_method(self) -> int:" in renamed
+    assert "return self.new_field" in renamed
+    assert "'new_field'" in renamed or '"new_field"' in renamed
+    assert "Beta(new_field=val)" in renamed
+    assert "a.new_method()" in renamed
+
+    trimmed = remove_nominal_classes(renamed, ("Beta",))
+    assert "Beta" not in trimmed.split("def caller")[0]
+    assert "Gamma, = declare_records(" in trimmed or "(Gamma,) = declare_records(" in trimmed
+
+
+def test_slice_top_level_declarations_carves_private_closure_and_sccs() -> None:
+    from pycodify import slice_top_level_declarations
+
+    src = """
+from pathlib import Path
+from typing import Sequence
+
+def _exclusive_helper(p: Path) -> str:
+    return p.name
+
+def _shared_helper(items: Sequence[str]) -> int:
+    return len(items)
+
+class MovedService:
+    def run(self, p: Path) -> int:
+        label = _exclusive_helper(p)
+        return _shared_helper([label])
+
+class RemainingService:
+    def count(self, items: Sequence[str]) -> int:
+        return _shared_helper(items)
+"""
+    sliced = slice_top_level_declarations(src, ("MovedService",))
+    assert sliced.moved_symbols == ("_exclusive_helper", "MovedService")
+    assert "from pathlib import Path" in sliced.required_import_lines
+    assert sliced.moved_needs_from_remaining == ("_shared_helper",)
+    assert sliced.remaining_needs_from_moved == ()
+    assert "class MovedService" not in sliced.remaining_source
+    assert "def _exclusive_helper" not in sliced.remaining_source
+    assert "class RemainingService" in sliced.remaining_source
