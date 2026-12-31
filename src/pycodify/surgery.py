@@ -391,14 +391,103 @@ _BATCH_SEQ_CALLEES: frozenset[str] = frozenset({"declare_markers", "declare_empt
 _REGISTER_DECORATOR_CALLEES: frozenset[str] = frozenset(
     {"register_member", "register_dataclass_member", "register_record"}
 )
+_TRIPLE_SINGLE = "'" * 3
+_QUOTE_PREFIXES: tuple[str, ...] = ('"""', _TRIPLE_SINGLE, '"', "'")
+_SIMPLE_QUOTES: tuple[str, ...] = ('"', "'")
+_TOKEN_RENAME_TYPES: frozenset[int] = frozenset({tokenize.NAME, tokenize.STRING})
 
 
-def _short_callee_name(expr: ast.expr) -> str:
-    if isinstance(expr, ast.Name):
-        return expr.id
-    if isinstance(expr, ast.Attribute):
-        return expr.attr
-    return ""
+class _SingleNodeExtractor(ast.NodeVisitor):
+    """Base single-node AST visitor avoiding external ``isinstance`` switches."""
+
+    def generic_visit(self, node: ast.AST) -> None:
+        del node
+
+
+class _CalleeNameExtractor(_SingleNodeExtractor):
+    """Extract short callee name from ``ast.Name`` or ``ast.Attribute``."""
+
+    def __init__(self) -> None:
+        self.result: str = ""
+
+    def of(self, expr: ast.AST) -> str:
+        self.result = ""
+        self.visit(expr)
+        return self.result
+
+    def visit_Name(self, node: ast.Name) -> None:
+        self.result = node.id
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        self.result = node.attr
+
+
+class _StmtStartExtractor(_SingleNodeExtractor):
+    """Compute decorator-inclusive 1-indexed start line of an AST statement."""
+
+    def __init__(self) -> None:
+        self.start: int = 1
+
+    def of(self, stmt: ast.stmt) -> int:
+        self.start = stmt.lineno
+        self.visit(stmt)
+        return self.start
+
+    def _from_decorated(
+        self,
+        node: ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef,
+    ) -> None:
+        if node.decorator_list:
+            self.start = min(node.lineno, *(d.lineno for d in node.decorator_list))
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        self._from_decorated(node)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._from_decorated(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._from_decorated(node)
+
+
+class _StringLiteralExtractor(_SingleNodeExtractor):
+    """Extract ``(value, lineno, col_offset)`` when an AST node is a string constant."""
+
+    def __init__(self) -> None:
+        self.found: list[tuple[str, int, int]] = []
+
+    def of(self, node: ast.AST) -> tuple[str, int, int]:
+        self.found = []
+        self.visit(node)
+        return self.found[0] if self.found else ("", 0, 0)
+
+    def visit_Constant(self, node: ast.Constant) -> None:
+        if isinstance(node.value, str):
+            self.found.append((node.value, node.lineno, node.col_offset))
+
+
+def _short_callee_name(expr: ast.AST) -> str:
+    return _CalleeNameExtractor().of(expr)
+
+
+def _stmt_start_lineno(stmt: ast.stmt) -> int:
+    return _StmtStartExtractor().of(stmt)
+
+
+def _stmt_end_lineno(stmt: ast.stmt) -> int:
+    return stmt.end_lineno or stmt.lineno
+
+
+def _string_const_info(node: ast.AST) -> tuple[str, int, int]:
+    return _StringLiteralExtractor().of(node)
+
+
+def _register_decorator_args(dec: ast.expr) -> tuple[ast.expr, ...]:
+    if not isinstance(dec, ast.Call):
+        return ()
+    if _short_callee_name(dec.func) not in _REGISTER_DECORATOR_CALLEES:
+        return ()
+    return tuple(dec.args)
 
 
 def _byte_col_to_char_col(line_text: str, byte_col: int) -> int:
@@ -410,11 +499,38 @@ def _byte_col_to_char_col(line_text: str, byte_col: int) -> int:
     return len(raw[:byte_col].decode("utf-8", errors="ignore"))
 
 
+def _quote_matching(raw_token: str, new_value: str) -> str:
+    for prefix in _QUOTE_PREFIXES:
+        if raw_token.startswith(prefix):
+            return f"{prefix}{new_value}{prefix}"
+    return f"'{new_value}'"
+
+
+def _record_constant_rename(
+    lines: Sequence[str],
+    node: ast.AST,
+    old_val: str,
+    new_val: str,
+    pos_edits: dict[tuple[int, int, str], str],
+) -> None:
+    s_val, lineno, byte_col = _string_const_info(node)
+    if s_val != old_val:
+        return
+    if not (1 <= lineno <= len(lines)):
+        return
+    line_txt = lines[lineno - 1]
+    col = _byte_col_to_char_col(line_txt, byte_col)
+    for quote in _SIMPLE_QUOTES:
+        raw_tok = f"{quote}{old_val}{quote}"
+        if line_txt[col : col + len(raw_tok)] == raw_tok:
+            pos_edits[(lineno, col, raw_tok)] = _quote_matching(raw_tok, new_val)
+
+
 def _apply_exact_token_replacements(
     source: str,
     replacements_by_pos: Mapping[tuple[int, int, str], str],
     *,
-    fallback_line_renames: Mapping[tuple[int, str], str] | None = None,
+    fallback_line_renames: Mapping[tuple[int, str], str],
     validate_syntax: bool = True,
 ) -> str:
     if not replacements_by_pos and not fallback_line_renames:
@@ -422,16 +538,15 @@ def _apply_exact_token_replacements(
     tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
     rewritten: list[tokenize.TokenInfo] = []
     changed = False
-    line_map = fallback_line_renames or {}
     for tok in tokens:
-        if tok.type in (tokenize.NAME, tokenize.STRING):
+        if tok.type in _TOKEN_RENAME_TYPES:
             pos_key = (tok.start[0], tok.start[1], tok.string)
             line_key = (tok.start[0], tok.string)
             if pos_key in replacements_by_pos:
                 tok = tok._replace(string=replacements_by_pos[pos_key])
                 changed = True
-            elif tok.type == tokenize.NAME and line_key in line_map:
-                tok = tok._replace(string=line_map[line_key])
+            elif tok.type == tokenize.NAME and line_key in fallback_line_renames:
+                tok = tok._replace(string=fallback_line_renames[line_key])
                 changed = True
         rewritten.append(tok)
     if not changed:
@@ -442,9 +557,17 @@ def _apply_exact_token_replacements(
     return rendered
 
 
+def _argument_nodes(args: ast.arguments) -> list[ast.arg]:
+    collected = [*args.posonlyargs, *args.args, *args.kwonlyargs]
+    if args.vararg:
+        collected.append(args.vararg)
+    if args.kwarg:
+        collected.append(args.kwarg)
+    return collected
+
+
 class _LocalBindingCollector(ast.NodeVisitor):
-    """Collect local variable bindings and ``global`` declarations inside one
-    function/comprehension scope."""
+    """Collect local bindings and ``global`` declarations inside one lexical scope."""
 
     def __init__(self) -> None:
         self.bound: set[str] = set()
@@ -454,6 +577,12 @@ class _LocalBindingCollector(ast.NodeVisitor):
         for child in ast.walk(target):
             if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store):
                 self.bound.add(child.id)
+
+    def _bind_named_def(
+        self,
+        node: ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef,
+    ) -> None:
+        self.bound.add(node.name)
 
     def visit_Global(self, node: ast.Global) -> None:
         self.globals_declared.update(node.names)
@@ -465,7 +594,7 @@ class _LocalBindingCollector(ast.NodeVisitor):
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         self._record_target(node.target)
-        if node.value is not None:
+        if node.value:
             self.visit(node.value)
 
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
@@ -476,42 +605,36 @@ class _LocalBindingCollector(ast.NodeVisitor):
         self._record_target(node.target)
         self.visit(node.value)
 
-    def visit_For(self, node: ast.For) -> None:
+    def _visit_loop(self, node: ast.For | ast.AsyncFor) -> None:
         self._record_target(node.target)
         self.visit(node.iter)
-        for stmt in node.body:
-            self.visit(stmt)
-        for stmt in node.orelse:
+        for stmt in (*node.body, *node.orelse):
             self.visit(stmt)
 
+    def visit_For(self, node: ast.For) -> None:
+        self._visit_loop(node)
+
     def visit_AsyncFor(self, node: ast.AsyncFor) -> None:
-        self._record_target(node.target)
-        self.visit(node.iter)
+        self._visit_loop(node)
+
+    def _visit_with_block(self, node: ast.With | ast.AsyncWith) -> None:
+        for item in node.items:
+            self.visit(item.context_expr)
+            if item.optional_vars:
+                self._record_target(item.optional_vars)
         for stmt in node.body:
-            self.visit(stmt)
-        for stmt in node.orelse:
             self.visit(stmt)
 
     def visit_With(self, node: ast.With) -> None:
-        for item in node.items:
-            self.visit(item.context_expr)
-            if item.optional_vars is not None:
-                self._record_target(item.optional_vars)
-        for stmt in node.body:
-            self.visit(stmt)
+        self._visit_with_block(node)
 
     def visit_AsyncWith(self, node: ast.AsyncWith) -> None:
-        for item in node.items:
-            self.visit(item.context_expr)
-            if item.optional_vars is not None:
-                self._record_target(item.optional_vars)
-        for stmt in node.body:
-            self.visit(stmt)
+        self._visit_with_block(node)
 
     def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
         if node.name:
             self.bound.add(node.name)
-        if node.type is not None:
+        if node.type:
             self.visit(node.type)
         for stmt in node.body:
             self.visit(stmt)
@@ -524,12 +647,6 @@ class _LocalBindingCollector(ast.NodeVisitor):
         for alias in node.names:
             if alias.name != "*":
                 self.bound.add(alias.asname or alias.name)
-
-    def _bind_named_def(
-        self,
-        node: ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef,
-    ) -> None:
-        self.bound.add(node.name)
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         self._bind_named_def(node)
@@ -557,21 +674,12 @@ class _LocalBindingCollector(ast.NodeVisitor):
 
 
 def _scope_shadows_symbol(
-    args: ast.arguments | None,
+    arg_names: Iterable[str],
     body: Sequence[ast.AST],
     symbol: str,
 ) -> bool:
     collector = _LocalBindingCollector()
-    if args is not None:
-        all_args = [
-            *args.posonlyargs,
-            *args.args,
-            *args.kwonlyargs,
-            *([args.vararg] if args.vararg else []),
-            *([args.kwarg] if args.kwarg else []),
-        ]
-        for arg in all_args:
-            collector.bound.add(arg.arg)
+    collector.bound.update(arg_names)
     for item in body:
         collector.visit(item)
     if symbol in collector.globals_declared:
@@ -579,20 +687,8 @@ def _scope_shadows_symbol(
     return symbol in collector.bound
 
 
-def _quote_matching(raw_token: str, new_value: str) -> str:
-    quote = "'"
-    if raw_token.startswith('"""'):
-        quote = '"""'
-    elif raw_token.startswith(chr(39) * 3):
-        quote = chr(39) * 3
-    elif raw_token.startswith('"'):
-        quote = '"'
-    return f"{quote}{new_value}{quote}"
-
-
 class _ModuleSymbolRenamePlanner(ast.NodeVisitor):
-    """Plan lexical-scope-aware identifier and dynamic factory string renames for a
-    module symbol."""
+    """Plan lexical-scope-aware identifier and factory string renames for a module symbol."""
 
     def __init__(
         self,
@@ -602,7 +698,8 @@ class _ModuleSymbolRenamePlanner(ast.NodeVisitor):
         *,
         module_aliases: frozenset[str],
         include_declarations: bool,
-        allowed_import_modules: frozenset[str] | None,
+        allowed_import_modules: frozenset[str],
+        restrict_import_modules: bool,
         current_module: str,
         is_package_init: bool,
     ) -> None:
@@ -612,6 +709,7 @@ class _ModuleSymbolRenamePlanner(ast.NodeVisitor):
         self.module_aliases = module_aliases
         self.include_declarations = include_declarations
         self.allowed_import_modules = allowed_import_modules
+        self.restrict_import_modules = restrict_import_modules
         self.current_module = current_module
         self.is_package_init = is_package_init
         self.pos_edits: dict[tuple[int, int, str], str] = {}
@@ -624,74 +722,66 @@ class _ModuleSymbolRenamePlanner(ast.NodeVisitor):
             return _byte_col_to_char_col(self.lines[lineno - 1], byte_col)
         return byte_col
 
-    def _record_name_node(self, node: ast.Name) -> None:
+    def _can_edit_top_decl(self, was_top: bool) -> bool:
+        return was_top and self.include_declarations
+
+    def _is_alias_target_attr(self, node: ast.Attribute) -> bool:
+        if node.attr != self.old_name or self._shadow_depth != 0:
+            return False
+        return isinstance(node.value, ast.Name) and node.value.id in self.module_aliases
+
+    def _record_attr_tail(self, node: ast.Attribute) -> None:
+        end_line = node.end_lineno or node.lineno
+        end_col = node.end_col_offset or 0
+        if end_col > 0 and end_line == node.lineno:
+            attr_byte_col = end_col - len(self.old_name.encode("utf-8"))
+            col = self._char_col(end_line, attr_byte_col)
+            self.pos_edits[(end_line, col, self.old_name)] = self.new_name
+        else:
+            self.line_edits[(end_line, self.old_name)] = self.new_name
+
+    def visit_Name(self, node: ast.Name) -> None:
+        is_top_store = isinstance(node.ctx, ast.Store) and self._top_level
+        if is_top_store and not self.include_declarations:
+            return
         if node.id == self.old_name and self._shadow_depth == 0:
             col = self._char_col(node.lineno, node.col_offset)
             self.pos_edits[(node.lineno, col, self.old_name)] = self.new_name
 
-    def _record_string_literal(self, node: ast.Constant) -> None:
-        if isinstance(node.value, str) and node.value == self.old_name:
-            col = self._char_col(node.lineno, node.col_offset)
-            line_txt = self.lines[node.lineno - 1] if 1 <= node.lineno <= len(self.lines) else ""
-            for quote in ('"', "'"):
-                raw_tok = f"{quote}{self.old_name}{quote}"
-                if line_txt[col : col + len(raw_tok)] == raw_tok:
-                    self.pos_edits[(node.lineno, col, raw_tok)] = _quote_matching(
-                        raw_tok, self.new_name
-                    )
-
-    def _record_header_def(self, lineno: int) -> None:
-        self.line_edits[(lineno, self.old_name)] = self.new_name
-
-    def visit_Name(self, node: ast.Name) -> None:
-        if isinstance(node.ctx, ast.Store) and self._top_level and not self.include_declarations:
-            return
-        self._record_name_node(node)
-
     def visit_Attribute(self, node: ast.Attribute) -> None:
         self.visit(node.value)
-        if (
-            node.attr == self.old_name
-            and isinstance(node.value, ast.Name)
-            and node.value.id in self.module_aliases
-            and self._shadow_depth == 0
-        ):
-            end_line = node.end_lineno or node.lineno
-            if node.end_col_offset is not None and end_line == node.lineno:
-                attr_byte_col = node.end_col_offset - len(self.old_name.encode("utf-8"))
-                col = self._char_col(end_line, attr_byte_col)
-                self.pos_edits[(end_line, col, self.old_name)] = self.new_name
-            else:
-                self.line_edits[(end_line, self.old_name)] = self.new_name
+        if self._is_alias_target_attr(node):
+            self._record_attr_tail(node)
 
-    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+    def _import_module_matches(self, node: ast.ImportFrom) -> bool:
+        if not self.restrict_import_modules:
+            return True
         raw_mod = node.module or ""
         abs_mod = (
             _resolve_relative_import(self.current_module, self.is_package_init, node.level, raw_mod)
             if node.level > 0 and self.current_module
             else raw_mod
         )
-        mod_matches = self.allowed_import_modules is None or abs_mod in self.allowed_import_modules
+        return abs_mod in self.allowed_import_modules
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        mod_matches = self._import_module_matches(node)
         for alias in node.names:
             if alias.name == self.old_name and mod_matches:
                 col = self._char_col(alias.lineno, alias.col_offset)
                 self.pos_edits[(alias.lineno, col, self.old_name)] = self.new_name
-                if alias.asname and alias.asname == self.old_name:
+                if alias.asname == self.old_name:
                     self._shadow_depth += 1
-            elif (alias.asname or alias.name) == self.old_name and not mod_matches:
+            elif not mod_matches and (alias.asname or alias.name) == self.old_name:
                 if self._top_level:
                     self._shadow_depth += 1
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         was_top = self._top_level
-        for dec in node.decorator_list:
-            self.visit(dec)
-        for base in node.bases:
-            self.visit(base)
-        for kw in node.keywords:
-            self.visit(kw.value)
-        if node.name == self.old_name and was_top and self.include_declarations:
-            self._record_header_def(node.lineno)
+        for expr in (*node.decorator_list, *node.bases, *(kw.value for kw in node.keywords)):
+            self.visit(expr)
+        if self._can_edit_top_decl(was_top) and node.name == self.old_name:
+            self.line_edits[(node.lineno, self.old_name)] = self.new_name
         self._top_level = False
         for stmt in node.body:
             self.visit(stmt)
@@ -702,33 +792,25 @@ class _ModuleSymbolRenamePlanner(ast.NodeVisitor):
         node: ast.FunctionDef | ast.AsyncFunctionDef,
     ) -> None:
         was_top = self._top_level
+        edit_decl = self._can_edit_top_decl(was_top)
         for dec in node.decorator_list:
             self.visit(dec)
-            if (
-                was_top
-                and self.include_declarations
-                and isinstance(dec, ast.Call)
-                and _short_callee_name(dec.func) in _REGISTER_DECORATOR_CALLEES
-            ):
-                for arg in dec.args[:2]:
-                    if isinstance(arg, ast.Constant):
-                        self._record_string_literal(arg)
-        for default in [*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)]:
+            if edit_decl:
+                for dec_arg in _register_decorator_args(dec)[:2]:
+                    _record_constant_rename(
+                        self.lines, dec_arg, self.old_name, self.new_name, self.pos_edits
+                    )
+        for default in (*node.args.defaults, *(d for d in node.args.kw_defaults if d)):
             self.visit(default)
-        for fn_arg in [
-            *node.args.posonlyargs,
-            *node.args.args,
-            *node.args.kwonlyargs,
-            *([node.args.vararg] if node.args.vararg else []),
-            *([node.args.kwarg] if node.args.kwarg else []),
-        ]:
-            if fn_arg.annotation is not None:
+        fn_args = _argument_nodes(node.args)
+        for fn_arg in fn_args:
+            if fn_arg.annotation:
                 self.visit(fn_arg.annotation)
-        if node.returns is not None:
+        if node.returns:
             self.visit(node.returns)
-        if node.name == self.old_name and was_top and self.include_declarations:
-            self._record_header_def(node.lineno)
-        shadows = _scope_shadows_symbol(node.args, node.body, self.old_name)
+        if edit_decl and node.name == self.old_name:
+            self.line_edits[(node.lineno, self.old_name)] = self.new_name
+        shadows = _scope_shadows_symbol((a.arg for a in fn_args), node.body, self.old_name)
         if shadows:
             self._shadow_depth += 1
         self._top_level = False
@@ -745,9 +827,10 @@ class _ModuleSymbolRenamePlanner(ast.NodeVisitor):
         self._visit_function_like(node)
 
     def visit_Lambda(self, node: ast.Lambda) -> None:
-        for default in [*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)]:
+        for default in (*node.args.defaults, *(d for d in node.args.kw_defaults if d)):
             self.visit(default)
-        shadows = _scope_shadows_symbol(node.args, [node.body], self.old_name)
+        fn_args = _argument_nodes(node.args)
+        shadows = _scope_shadows_symbol((a.arg for a in fn_args), (node.body,), self.old_name)
         if shadows:
             self._shadow_depth += 1
         self.visit(node.body)
@@ -762,11 +845,12 @@ class _ModuleSymbolRenamePlanner(ast.NodeVisitor):
         if not generators:
             return
         self.visit(generators[0].iter)
-        comp_bound: set[str] = set()
-        for gen in generators:
-            for child in ast.walk(gen.target):
-                if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store):
-                    comp_bound.add(child.id)
+        comp_bound = {
+            child.id
+            for gen in generators
+            for child in ast.walk(gen.target)
+            if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store)
+        }
         shadows = self.old_name in comp_bound
         if shadows:
             self._shadow_depth += 1
@@ -793,37 +877,44 @@ class _ModuleSymbolRenamePlanner(ast.NodeVisitor):
     def visit_DictComp(self, node: ast.DictComp) -> None:
         self._visit_comprehension(node.generators, node.key, node.value)
 
+    def _record_str_seq(self, nodes: Iterable[ast.AST]) -> None:
+        for item in nodes:
+            _record_constant_rename(self.lines, item, self.old_name, self.new_name, self.pos_edits)
+
     def _scan_dynamic_factory_strings(self, call: ast.Call) -> None:
         callee = _short_callee_name(call.func)
         if callee in _SINGLE_CLASS_CALLEES:
-            for arg in call.args[:2]:
-                if isinstance(arg, ast.Constant):
-                    self._record_string_literal(arg)
+            self._record_str_seq(call.args[:2])
         elif callee in _BATCH_DICT_CALLEES:
             for arg in call.args[1:3]:
                 if isinstance(arg, ast.Dict):
-                    for k_node in arg.keys:
-                        if isinstance(k_node, ast.Constant):
-                            self._record_string_literal(k_node)
+                    self._record_str_seq(k for k in arg.keys if k)
         elif callee in _BATCH_SEQ_CALLEES:
             for arg in call.args[1:3]:
                 if isinstance(arg, (ast.Tuple, ast.List)):
-                    for elt in arg.elts:
-                        if isinstance(elt, ast.Constant):
-                            self._record_string_literal(elt)
+                    self._record_str_seq(arg.elts)
 
     def visit_Assign(self, node: ast.Assign) -> None:
-        if self._top_level and self.include_declarations:
-            is_dunder_all = any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets)
-            if is_dunder_all and isinstance(node.value, (ast.List, ast.Tuple)):
-                for elt in node.value.elts:
-                    if isinstance(elt, ast.Constant):
-                        self._record_string_literal(elt)
+        if self._can_edit_top_decl(self._top_level):
+            if _targets_include_dunder_all(node.targets) and isinstance(
+                node.value, (ast.List, ast.Tuple)
+            ):
+                self._record_str_seq(node.value.elts)
             if isinstance(node.value, ast.Call):
                 self._scan_dynamic_factory_strings(node.value)
         for tgt in node.targets:
             self.visit(tgt)
         self.visit(node.value)
+
+
+def _targets_include_dunder_all(targets: Sequence[ast.expr]) -> bool:
+    return any(isinstance(t, ast.Name) and t.id == "__all__" for t in targets)
+
+
+def _valid_rename_pair(old_val: str, new_val: str) -> bool:
+    if not old_val or not new_val:
+        return False
+    return old_val != new_val
 
 
 def rename_module_symbol(
@@ -833,20 +924,17 @@ def rename_module_symbol(
     *,
     module_aliases: Iterable[str] = (),
     include_declarations: bool = True,
-    rewrite_import_from_modules: Iterable[str] | None = None,
+    rewrite_import_from_modules: Iterable[str] = (),
     current_module: str = "",
     is_package_init: bool = False,
     validate_syntax: bool = True,
 ) -> str:
-    """Rename a module-level class, function, or variable across declarations,
-    imports, and non-shadowed scopes."""
-    if not old_name or not new_name or old_name == new_name:
+    """Rename a module-level symbol across declarations, imports, and non-shadowed scopes."""
+    if not _valid_rename_pair(old_name, new_name):
         return source
     tree = ast.parse(source)
     lines = source.splitlines()
-    allowed = (
-        frozenset(rewrite_import_from_modules) if rewrite_import_from_modules is not None else None
-    )
+    allowed = frozenset(rewrite_import_from_modules)
     planner = _ModuleSymbolRenamePlanner(
         lines,
         old_name,
@@ -854,6 +942,7 @@ def rename_module_symbol(
         module_aliases=frozenset(module_aliases),
         include_declarations=include_declarations,
         allowed_import_modules=allowed,
+        restrict_import_modules=bool(allowed),
         current_module=current_module,
         is_package_init=is_package_init,
     )
@@ -867,8 +956,7 @@ def rename_module_symbol(
 
 
 class _MemberRenamePlanner(ast.NodeVisitor):
-    """Plan AST-guided renames of class member definitions, attribute reads/writes,
-    and keyword calls."""
+    """Plan AST-guided renames of class members, attribute accesses, and keyword arguments."""
 
     def __init__(
         self,
@@ -877,7 +965,8 @@ class _MemberRenamePlanner(ast.NodeVisitor):
         new_member: str,
         *,
         owner_classes: frozenset[str],
-        target_attr_lines: frozenset[int] | None,
+        target_attr_lines: frozenset[int],
+        restrict_attr_lines: bool,
         keyword_callees: frozenset[str],
     ) -> None:
         self.lines = source_lines
@@ -885,6 +974,7 @@ class _MemberRenamePlanner(ast.NodeVisitor):
         self.new_member = new_member
         self.owner_classes = owner_classes
         self.target_attr_lines = target_attr_lines
+        self.restrict_attr_lines = restrict_attr_lines
         self.keyword_callees = keyword_callees
         self.pos_edits: dict[tuple[int, int, str], str] = {}
         self.line_edits: dict[tuple[int, str], str] = {}
@@ -895,66 +985,65 @@ class _MemberRenamePlanner(ast.NodeVisitor):
             return _byte_col_to_char_col(self.lines[lineno - 1], byte_col)
         return byte_col
 
-    def _record_str_const(self, node: ast.Constant) -> None:
-        if isinstance(node.value, str) and node.value == self.old_member:
-            col = self._char_col(node.lineno, node.col_offset)
-            line_txt = self.lines[node.lineno - 1] if 1 <= node.lineno <= len(self.lines) else ""
-            for quote in ('"', "'"):
-                raw_tok = f"{quote}{self.old_member}{quote}"
-                if line_txt[col : col + len(raw_tok)] == raw_tok:
-                    self.pos_edits[(node.lineno, col, raw_tok)] = _quote_matching(
-                        raw_tok, self.new_member
-                    )
+    def _record_member_str(self, node: ast.AST) -> None:
+        _record_constant_rename(self.lines, node, self.old_member, self.new_member, self.pos_edits)
 
     def _scan_factory_member_specs(self, expr: ast.AST) -> None:
         for sub in ast.walk(expr):
             if isinstance(sub, (ast.Tuple, ast.List)) and sub.elts:
-                first = sub.elts[0]
-                if isinstance(first, ast.Constant):
-                    self._record_str_const(first)
+                self._record_member_str(sub.elts[0])
             elif isinstance(sub, ast.Dict):
                 for k_node in sub.keys:
-                    if isinstance(k_node, ast.Constant):
-                        self._record_str_const(k_node)
+                    if k_node:
+                        self._record_member_str(k_node)
             elif isinstance(sub, ast.keyword) and sub.arg == self.old_member:
                 col = self._char_col(sub.lineno, sub.col_offset)
                 self.pos_edits[(sub.lineno, col, self.old_member)] = self.new_member
 
+    def _inspect_owner_body_stmt(self, stmt: ast.stmt) -> None:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if stmt.name == self.old_member:
+                self.line_edits[(stmt.lineno, self.old_member)] = self.new_member
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            self._record_class_target_or_slots(stmt.target, stmt.value)
+        elif isinstance(stmt, ast.Assign):
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Name):
+                    self._record_class_target_or_slots(tgt, stmt.value)
+
+    def _record_class_target_or_slots(
+        self,
+        target: ast.Name,
+        value: ast.expr | None,
+    ) -> None:
+        if target.id == self.old_member:
+            col = self._char_col(target.lineno, target.col_offset)
+            self.pos_edits[(target.lineno, col, self.old_member)] = self.new_member
+        elif target.id == "__slots__" and value:
+            for sub in ast.walk(value):
+                self._record_member_str(sub)
+
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         prev_owner = self._in_owner_class
         self._in_owner_class = node.name in self.owner_classes
-        for dec in node.decorator_list:
-            self.visit(dec)
-        for base in node.bases:
-            self.visit(base)
+        for expr in (*node.decorator_list, *node.bases):
+            self.visit(expr)
         for stmt in node.body:
             if self._in_owner_class:
-                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    if stmt.name == self.old_member:
-                        self.line_edits[(stmt.lineno, self.old_member)] = self.new_member
-                elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-                    if stmt.target.id == self.old_member:
-                        col = self._char_col(stmt.target.lineno, stmt.target.col_offset)
-                        self.pos_edits[(stmt.target.lineno, col, self.old_member)] = self.new_member
-                    elif stmt.target.id == "__slots__" and stmt.value is not None:
-                        for sub in ast.walk(stmt.value):
-                            if isinstance(sub, ast.Constant):
-                                self._record_str_const(sub)
-                elif isinstance(stmt, ast.Assign):
-                    for tgt in stmt.targets:
-                        if isinstance(tgt, ast.Name) and tgt.id == self.old_member:
-                            col = self._char_col(tgt.lineno, tgt.col_offset)
-                            self.pos_edits[(tgt.lineno, col, self.old_member)] = self.new_member
-                        elif isinstance(tgt, ast.Name) and tgt.id == "__slots__":
-                            for sub in ast.walk(stmt.value):
-                                if isinstance(sub, ast.Constant):
-                                    self._record_str_const(sub)
+                self._inspect_owner_body_stmt(stmt)
             was_owner = self._in_owner_class
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 self._in_owner_class = False
             self.visit(stmt)
             self._in_owner_class = was_owner
         self._in_owner_class = prev_owner
+
+    def _scan_batch_dict_owners(self, call: ast.Call) -> None:
+        for arg in call.args[1:3]:
+            if isinstance(arg, ast.Dict):
+                for k_node, v_node in zip(arg.keys, arg.values):
+                    if k_node and _string_const_info(k_node)[0] in self.owner_classes:
+                        self._scan_factory_member_specs(v_node)
 
     def visit_Assign(self, node: ast.Assign) -> None:
         if isinstance(node.value, ast.Call):
@@ -968,31 +1057,21 @@ class _MemberRenamePlanner(ast.NodeVisitor):
             if callee in _SINGLE_CLASS_CALLEES and (target_names & self.owner_classes):
                 self._scan_factory_member_specs(node.value)
             elif callee in _BATCH_DICT_CALLEES:
-                for arg in node.value.args[1:3]:
-                    if isinstance(arg, ast.Dict):
-                        for k_node, v_node in zip(arg.keys, arg.values):
-                            if (
-                                isinstance(k_node, ast.Constant)
-                                and isinstance(k_node.value, str)
-                                and k_node.value in self.owner_classes
-                                and v_node is not None
-                            ):
-                                self._scan_factory_member_specs(v_node)
+                self._scan_batch_dict_owners(node.value)
         self.generic_visit(node)
+
+    def _decorator_targets_owner(self, fn_name: str, dec_args: Sequence[ast.expr]) -> bool:
+        if fn_name in self.owner_classes:
+            return True
+        return any(_string_const_info(a)[0] in self.owner_classes for a in dec_args[:2])
 
     def _visit_registered_fn(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         for dec in node.decorator_list:
-            if (
-                isinstance(dec, ast.Call)
-                and _short_callee_name(dec.func) in _REGISTER_DECORATOR_CALLEES
-            ):
-                if node.name in self.owner_classes or any(
-                    isinstance(a, ast.Constant) and a.value in self.owner_classes
-                    for a in dec.args[:2]
-                ):
-                    self._scan_factory_member_specs(dec)
-                    if len(dec.args) >= 3 and isinstance(dec.args[2], ast.Constant):
-                        self._record_str_const(dec.args[2])
+            dec_args = _register_decorator_args(dec)
+            if dec_args and self._decorator_targets_owner(node.name, dec_args):
+                self._scan_factory_member_specs(dec)
+                if len(dec_args) >= 3:
+                    self._record_member_str(dec_args[2])
         self.generic_visit(node)
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
@@ -1001,23 +1080,26 @@ class _MemberRenamePlanner(ast.NodeVisitor):
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
         self._visit_registered_fn(node)
 
+    def _line_is_eligible(self, lineno: int) -> bool:
+        if not self.restrict_attr_lines:
+            return True
+        return lineno in self.target_attr_lines
+
     def visit_Attribute(self, node: ast.Attribute) -> None:
         self.visit(node.value)
-        if node.attr == self.old_member:
-            if self.target_attr_lines is None or node.lineno in self.target_attr_lines:
-                end_line = node.end_lineno or node.lineno
-                if node.end_col_offset is not None and end_line == node.lineno:
-                    attr_byte_col = node.end_col_offset - len(self.old_member.encode("utf-8"))
-                    col = self._char_col(end_line, attr_byte_col)
-                    self.pos_edits[(end_line, col, self.old_member)] = self.new_member
-                else:
-                    self.line_edits[(end_line, self.old_member)] = self.new_member
+        if node.attr == self.old_member and self._line_is_eligible(node.lineno):
+            end_line = node.end_lineno or node.lineno
+            end_col = node.end_col_offset or 0
+            if end_col > 0 and end_line == node.lineno:
+                attr_byte_col = end_col - len(self.old_member.encode("utf-8"))
+                col = self._char_col(end_line, attr_byte_col)
+                self.pos_edits[(end_line, col, self.old_member)] = self.new_member
+            else:
+                self.line_edits[(end_line, self.old_member)] = self.new_member
 
     def visit_Call(self, node: ast.Call) -> None:
-        callee_short = _short_callee_name(node.func)
-        callee_full = ast.unparse(node.func)
-        matches_callee = bool({callee_short, callee_full} & self.keyword_callees)
-        if matches_callee:
+        callee_names = {_short_callee_name(node.func), ast.unparse(node.func)}
+        if callee_names & self.keyword_callees:
             for kw in node.keywords:
                 if kw.arg == self.old_member:
                     col = self._char_col(kw.lineno, kw.col_offset)
@@ -1031,22 +1113,24 @@ def rename_member_references(
     new_member: str,
     *,
     owner_classes: Iterable[str] = (),
-    target_attr_lines: frozenset[int] | None = None,
+    target_attr_lines: Iterable[int] = (),
     keyword_callees: Iterable[str] = (),
     validate_syntax: bool = True,
 ) -> str:
-    """Rename a class method, field, or attribute across explicit/dynamic owners,
-    attribute sites, and keyword calls."""
-    if not old_member or not new_member or old_member == new_member:
+    """Rename a class method, field, or attribute across owners, attribute sites,
+    and keyword calls."""
+    if not _valid_rename_pair(old_member, new_member):
         return source
     tree = ast.parse(source)
     lines = source.splitlines()
+    line_filter = frozenset(target_attr_lines)
     planner = _MemberRenamePlanner(
         lines,
         old_member,
         new_member,
         owner_classes=frozenset(owner_classes),
-        target_attr_lines=target_attr_lines,
+        target_attr_lines=line_filter,
+        restrict_attr_lines=bool(line_filter),
         keyword_callees=frozenset(keyword_callees),
     )
     planner.visit(tree)
@@ -1056,19 +1140,6 @@ def rename_member_references(
         fallback_line_renames=planner.line_edits,
         validate_syntax=validate_syntax,
     )
-
-
-def _stmt_start_lineno(stmt: ast.stmt) -> int:
-    if (
-        isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
-        and stmt.decorator_list
-    ):
-        return min(stmt.lineno, *(d.lineno for d in stmt.decorator_list))
-    return stmt.lineno
-
-
-def _stmt_end_lineno(stmt: ast.stmt) -> int:
-    return stmt.end_lineno or stmt.lineno
 
 
 def _is_empty_placeholder_body(body: Sequence[ast.stmt]) -> bool:
@@ -1082,63 +1153,71 @@ def _is_empty_placeholder_body(body: Sequence[ast.stmt]) -> bool:
     return True
 
 
+def _filter_batch_dict_arg(
+    args: list[ast.expr],
+    removed: frozenset[str],
+) -> bool:
+    dict_idx = 1 if len(args) == 2 else (2 if len(args) >= 3 else -1)
+    if dict_idx < 0 or not isinstance(args[dict_idx], ast.Dict):
+        return False
+    old_dict = args[dict_idx]
+    assert isinstance(old_dict, ast.Dict)
+    new_keys: list[ast.expr | None] = []
+    new_vals: list[ast.expr] = []
+    for k_node, v_node in zip(old_dict.keys, old_dict.values):
+        if k_node and _string_const_info(k_node)[0] in removed:
+            continue
+        new_keys.append(k_node)
+        new_vals.append(v_node)
+    args[dict_idx] = ast.Dict(keys=new_keys, values=new_vals)
+    return True
+
+
+def _filter_batch_seq_arg(
+    callee: str,
+    args: list[ast.expr],
+    removed: frozenset[str],
+) -> bool:
+    seq_idx = 2 if callee == "declare_empty_members" else 1
+    if seq_idx >= len(args) or not isinstance(args[seq_idx], (ast.Tuple, ast.List)):
+        return False
+    old_seq = args[seq_idx]
+    assert isinstance(old_seq, (ast.Tuple, ast.List))
+    kept_elts = [elt for elt in old_seq.elts if _string_const_info(elt)[0] not in removed]
+    args[seq_idx] = ast.Tuple(elts=kept_elts, ctx=ast.Load())
+    return True
+
+
 def _rewrite_partial_batch_assign(
     stmt: ast.Assign,
     removed: frozenset[str],
-) -> LineSpanEdit | None:
+    edits: list[LineSpanEdit],
+) -> bool:
     if len(stmt.targets) != 1 or not isinstance(stmt.value, ast.Call):
-        return None
+        return False
     lhs = stmt.targets[0]
     if not isinstance(lhs, (ast.Tuple, ast.List)):
-        return None
+        return False
     lhs_names = [elt.id if isinstance(elt, ast.Name) else "" for elt in lhs.elts]
     if not any(name in removed for name in lhs_names):
-        return None
+        return False
     kept_names = [name for name in lhs_names if name and name not in removed]
     start = _stmt_start_lineno(stmt)
     end = _stmt_end_lineno(stmt)
     if not kept_names:
-        return LineSpanEdit(start, end, "")
+        edits.append(LineSpanEdit(start, end, ""))
+        return True
 
     call = stmt.value
     callee = _short_callee_name(call.func)
     new_args = list(call.args)
+    rewrote_arg = False
     if callee in _BATCH_DICT_CALLEES:
-        dict_idx = 1 if len(new_args) == 2 else (2 if len(new_args) >= 3 else -1)
-        if dict_idx < 0 or not isinstance(new_args[dict_idx], ast.Dict):
-            return None
-        old_dict = new_args[dict_idx]
-        assert isinstance(old_dict, ast.Dict)
-        new_keys: list[ast.expr | None] = []
-        new_vals: list[ast.expr] = []
-        for k_node, v_node in zip(old_dict.keys, old_dict.values):
-            if (
-                isinstance(k_node, ast.Constant)
-                and isinstance(k_node.value, str)
-                and k_node.value in removed
-            ):
-                continue
-            new_keys.append(k_node)
-            new_vals.append(v_node)
-        new_args[dict_idx] = ast.Dict(keys=new_keys, values=new_vals)
+        rewrote_arg = _filter_batch_dict_arg(new_args, removed)
     elif callee in _BATCH_SEQ_CALLEES:
-        seq_idx = 2 if callee == "declare_empty_members" else 1
-        if seq_idx >= len(new_args) or not isinstance(new_args[seq_idx], (ast.Tuple, ast.List)):
-            return None
-        old_seq = new_args[seq_idx]
-        assert isinstance(old_seq, (ast.Tuple, ast.List))
-        kept_elts = [
-            elt
-            for elt in old_seq.elts
-            if not (
-                isinstance(elt, ast.Constant)
-                and isinstance(elt.value, str)
-                and elt.value in removed
-            )
-        ]
-        new_args[seq_idx] = ast.Tuple(elts=kept_elts, ctx=ast.Load())
-    else:
-        return None
+        rewrote_arg = _filter_batch_seq_arg(callee, new_args, removed)
+    if not rewrote_arg:
+        return False
 
     new_lhs = ast.Tuple(
         elts=[ast.Name(id=name, ctx=ast.Store()) for name in kept_names],
@@ -1148,7 +1227,49 @@ def _rewrite_partial_batch_assign(
     new_assign = ast.fix_missing_locations(ast.Assign(targets=[new_lhs], value=new_call))
     indent = " " * stmt.col_offset
     rendered = "\n".join(f"{indent}{line}" for line in ast.unparse(new_assign).splitlines())
-    return LineSpanEdit(start, end, rendered)
+    edits.append(LineSpanEdit(start, end, rendered))
+    return True
+
+
+def _is_removed_registered_function(
+    stmt: ast.FunctionDef | ast.AsyncFunctionDef,
+    removed: frozenset[str],
+) -> bool:
+    for dec in stmt.decorator_list:
+        dec_args = _register_decorator_args(dec)
+        if not dec_args:
+            continue
+        if stmt.name in removed:
+            return True
+        if any(_string_const_info(a)[0] in removed for a in dec_args[:2]):
+            return True
+    return False
+
+
+def _is_single_factory_call(expr: ast.expr | None) -> bool:
+    if not isinstance(expr, ast.Call):
+        return False
+    return _short_callee_name(expr.func) in _SINGLE_CLASS_CALLEES
+
+
+def _is_removed_single_assign(stmt: ast.Assign, removed: frozenset[str]) -> bool:
+    if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
+        return False
+    return stmt.targets[0].id in removed and _is_single_factory_call(stmt.value)
+
+
+def _is_removed_single_ann_assign(stmt: ast.AnnAssign, removed: frozenset[str]) -> bool:
+    if not isinstance(stmt.target, ast.Name):
+        return False
+    return stmt.target.id in removed and _is_single_factory_call(stmt.value)
+
+
+def _is_empty_type_checking_if(stmt: ast.stmt) -> bool:
+    if not isinstance(stmt, ast.If) or stmt.orelse:
+        return False
+    if ast.unparse(stmt.test).rsplit(".", 1)[-1] != "TYPE_CHECKING":
+        return False
+    return _is_empty_placeholder_body(stmt.body)
 
 
 def remove_nominal_classes(
@@ -1170,28 +1291,14 @@ def remove_nominal_classes(
         if isinstance(stmt, ast.ClassDef) and stmt.name in removed:
             edits.append(LineSpanEdit(start, end, ""))
         elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            is_reg = any(
-                isinstance(d, ast.Call)
-                and _short_callee_name(d.func) in _REGISTER_DECORATOR_CALLEES
-                and (
-                    stmt.name in removed
-                    or any(isinstance(a, ast.Constant) and a.value in removed for a in d.args[:2])
-                )
-                for d in stmt.decorator_list
-            )
-            if is_reg:
+            if _is_removed_registered_function(stmt, removed):
                 edits.append(LineSpanEdit(start, end, ""))
         elif isinstance(stmt, ast.Assign):
-            is_dunder_all = any(isinstance(t, ast.Name) and t.id == "__all__" for t in stmt.targets)
-            if is_dunder_all and isinstance(stmt.value, (ast.List, ast.Tuple)):
+            if _targets_include_dunder_all(stmt.targets) and isinstance(
+                stmt.value, (ast.List, ast.Tuple)
+            ):
                 kept_all = [
-                    elt
-                    for elt in stmt.value.elts
-                    if not (
-                        isinstance(elt, ast.Constant)
-                        and isinstance(elt.value, str)
-                        and elt.value in removed
-                    )
+                    elt for elt in stmt.value.elts if _string_const_info(elt)[0] not in removed
                 ]
                 if len(kept_all) != len(stmt.value.elts):
                     new_seq: ast.expr = (
@@ -1204,33 +1311,13 @@ def remove_nominal_classes(
                     )
                     edits.append(LineSpanEdit(start, end, ast.unparse(new_all)))
                 continue
-            partial = _rewrite_partial_batch_assign(stmt, removed)
-            if partial is not None:
-                edits.append(partial)
+            if _rewrite_partial_batch_assign(stmt, removed, edits):
                 continue
-            if (
-                len(stmt.targets) == 1
-                and isinstance(stmt.targets[0], ast.Name)
-                and stmt.targets[0].id in removed
-                and isinstance(stmt.value, ast.Call)
-                and _short_callee_name(stmt.value.func) in _SINGLE_CLASS_CALLEES
-            ):
+            if _is_removed_single_assign(stmt, removed):
                 edits.append(LineSpanEdit(start, end, ""))
-        elif (
-            isinstance(stmt, ast.AnnAssign)
-            and isinstance(stmt.target, ast.Name)
-            and stmt.target.id in removed
-            and isinstance(stmt.value, ast.Call)
-            and _short_callee_name(stmt.value.func) in _SINGLE_CLASS_CALLEES
-        ):
+        elif isinstance(stmt, ast.AnnAssign) and _is_removed_single_ann_assign(stmt, removed):
             edits.append(LineSpanEdit(start, end, ""))
-        elif (
-            prune_empty_type_checking
-            and isinstance(stmt, ast.If)
-            and ast.unparse(stmt.test).rsplit(".", 1)[-1] == "TYPE_CHECKING"
-            and not stmt.orelse
-            and _is_empty_placeholder_body(stmt.body)
-        ):
+        elif prune_empty_type_checking and _is_empty_type_checking_if(stmt):
             edits.append(LineSpanEdit(start, end, ""))
     if not edits:
         return source
@@ -1257,10 +1344,10 @@ def _collect_loaded_names(stmt: ast.AST, excluded: frozenset[str]) -> set[str]:
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
             if node.id not in excluded:
                 loaded.add(node.id)
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            val = node.value.strip()
-            if val and val.isidentifier() and val not in excluded:
-                loaded.add(val)
+        else:
+            s_val = _string_const_info(node)[0].strip()
+            if s_val.isidentifier() and s_val not in excluded:
+                loaded.add(s_val)
     return loaded
 
 
@@ -1268,17 +1355,10 @@ def _defined_top_symbols(stmt: ast.stmt) -> tuple[str, ...]:
     if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
         names = [stmt.name]
         for dec in stmt.decorator_list:
-            if (
-                isinstance(dec, ast.Call)
-                and _short_callee_name(dec.func) in _REGISTER_DECORATOR_CALLEES
-            ):
-                for arg in dec.args[:2]:
-                    if (
-                        isinstance(arg, ast.Constant)
-                        and isinstance(arg.value, str)
-                        and arg.value not in names
-                    ):
-                        names.append(arg.value)
+            for arg in _register_decorator_args(dec)[:2]:
+                s_val = _string_const_info(arg)[0]
+                if s_val and s_val not in names:
+                    names.append(s_val)
         return tuple(names)
     if isinstance(stmt, ast.Assign):
         out: list[str] = []
@@ -1339,8 +1419,8 @@ def slice_top_level_declarations(
     include_private_closure: bool = True,
     validate_syntax: bool = True,
 ) -> DeclarationSlice:
-    """Carve ``seed_symbols`` (plus exclusive private helpers) out of ``source`` with
-    SCC & import tracking."""
+    """Carve ``seed_symbols`` (plus exclusive private helpers) out of ``source``
+    with SCC tracking."""
     tree = ast.parse(source)
     lines = source.splitlines()
     import_line_by_bound: dict[str, str] = {}
@@ -1394,10 +1474,10 @@ def slice_top_level_declarations(
                 for ref in refs
             }
             for cand in sorted(moved_refs & all_defined):
-                if cand in moved_syms:
+                if cand in moved_syms or cand in non_moved_refs:
                     continue
                 is_private = cand.startswith("_") and not cand.startswith("__")
-                if is_private and cand not in non_moved_refs:
+                if is_private:
                     cand_idx = stmt_by_sym[cand]
                     cand_defs = set(stmt_records[cand_idx][2])
                     if not (cand_defs & non_moved_refs):
