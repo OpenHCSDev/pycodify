@@ -15,8 +15,12 @@ from pycodify import (
     ensure_module_imports,
     generate_python_source,
     insert_top_level_declarations,
+    remove_nominal_classes,
+    rename_member_references,
+    rename_module_symbol,
     replace_identifier_tokens,
     rewrite_module_import_paths,
+    slice_top_level_declarations,
 )
 
 DATACLASS_IMPORT = ("dataclasses", "dataclass")
@@ -141,7 +145,6 @@ def test_rewrite_module_import_paths_and_token_renames() -> None:
 
 
 def test_rename_module_symbol_respects_lexical_shadowing_and_dynamic_factories() -> None:
-    from pycodify import rename_module_symbol
 
     src = """
 from other import OldWidget as LocalAlias
@@ -178,7 +181,6 @@ def local_shadow() -> int:
 
 
 def test_rename_member_references_and_remove_nominal_classes_batch() -> None:
-    from pycodify import remove_nominal_classes, rename_member_references
 
     src = """
 class Alpha:
@@ -225,7 +227,6 @@ def caller(a: Alpha) -> Beta:
 
 
 def test_slice_top_level_declarations_carves_private_closure_and_sccs() -> None:
-    from pycodify import slice_top_level_declarations
 
     src = """
 from pathlib import Path
