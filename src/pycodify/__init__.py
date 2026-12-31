@@ -28,15 +28,20 @@ from .documents import SourceDocument
 from .imports import resolve_imports
 from .paths import PathCollector, PathConstructor, PathFactoring
 from .surgery import (
+    DeclarationSlice,
     LineSpanEdit,
     apply_line_span_edits,
     ensure_module_imports,
     insert_top_level_declarations,
+    remove_nominal_classes,
+    rename_member_references,
+    rename_module_symbol,
     replace_identifier_tokens,
     rewrite_module_import_paths,
+    slice_top_level_declarations,
 )
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "AnnotatedAssignment",
@@ -49,6 +54,11 @@ __all__ = [
     "DecoratedDeclaration",
     "FormatContext",
     "FunctionDeclaration",
+    "DeclarationSlice",
+    "remove_nominal_classes",
+    "rename_member_references",
+    "rename_module_symbol",
+    "slice_top_level_declarations",
     "LineSpanEdit",
     "PathCollector",
     "PathConstructor",
