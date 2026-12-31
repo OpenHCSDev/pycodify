@@ -7,7 +7,7 @@
       {
         "path": "src/pycodify/__init__.py",
         "role": "Public package exports and version declaration.",
-        "sha256": "91242d3c61b5e7554889ad70fdbb9300943410abc408bc6bf031b2c43aa0a1c7"
+        "sha256": "5338fd6b37ba4af16c607b88031f6a2cc4b58d1f4ace512ae1e2a6e7e5b83f60"
       }
     ],
     "diataxis": "tutorial",
