@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ast
+
 import pytest
 
 from pycodify import (
@@ -11,16 +13,24 @@ from pycodify import (
     CodeBlock,
     FunctionDeclaration,
     LineSpanEdit,
+    append_class_members,
     apply_line_span_edits,
     ensure_module_imports,
+    find_class_def,
+    first_class_body_lineno,
     generate_python_source,
+    hoist_forward_base_declarations,
     insert_top_level_declarations,
+    prune_imported_symbols,
     remove_nominal_classes,
     rename_member_references,
     rename_module_symbol,
+    replace_ast_expr_spans,
     replace_identifier_tokens,
+    rewrite_class_header_bases,
     rewrite_module_import_paths,
     slice_top_level_declarations,
+    splice_base_into_class_header,
 )
 
 DATACLASS_IMPORT = ("dataclasses", "dataclass")
@@ -255,3 +265,130 @@ class RemainingService:
     assert "class MovedService" not in sliced.remaining_source
     assert "def _exclusive_helper" not in sliced.remaining_source
     assert "class RemainingService" in sliced.remaining_source
+
+
+def test_rewrite_class_header_bases_and_constant_aware_insertion() -> None:
+    src = (
+        "from __future__ import annotations\n"
+        "from dataclasses import dataclass\n"
+        "\n"
+        "_PREFIX = 'v1'\n"
+        "\n"
+        "@dataclass(frozen=True)\n"
+        "class Consumer(\n"
+        "    OldBase,\n"
+        "    affix='Item',\n"
+        "):\n"
+        "    @property\n"
+        "    def tag(self) -> str:\n"
+        "        return _PREFIX\n"
+    )
+    cls_node = find_class_def(ast.parse(src), "Consumer")
+    assert cls_node
+    assert first_class_body_lineno(cls_node) == 11
+
+    rewritten = rewrite_class_header_bases(src, "Consumer", ("NewMixin", "OldBase"))
+    assert "class Consumer(NewMixin, OldBase, affix='Item'):" in rewritten
+    assert "@property\n    def tag(self) -> str:" in rewritten
+
+    bare = rewrite_class_header_bases(rewritten, "Consumer", (), keywords=())
+    assert "class Consumer:\n    @property" in bare
+
+    anchored = insert_top_level_declarations(
+        rewritten,
+        ["class NewMixin:\n    pass"],
+        before_symbols=("Consumer",),
+        after_module_constants=True,
+    )
+    assert anchored.index("_PREFIX = 'v1'") < anchored.index("class NewMixin:")
+    assert anchored.index("class NewMixin:") < anchored.index("class Consumer(")
+
+
+def test_rename_module_symbol_local_import_and_annotation_strings() -> None:
+    src = (
+        "class Mode:\n"
+        "    cached: 'TransportDeclaration | None' = None\n"
+        "\n"
+        "    def resolve(self) -> 'TransportDeclaration':\n"
+        "        from pkg.modes import TransportDeclaration\n"
+        "        return TransportDeclaration.__registry__['tcp']\n"
+        "\n"
+        "    def unrelated(self) -> int:\n"
+        "        from other.modes import TransportDeclaration\n"
+        "        return TransportDeclaration.count\n"
+    )
+    renamed = rename_module_symbol(
+        src,
+        "TransportDeclaration",
+        "Transport",
+        include_declarations=False,
+        rewrite_import_from_modules=("pkg.modes",),
+        current_module="pkg.cfg",
+    )
+    assert "cached: 'Transport | None' = None" in renamed
+    assert "def resolve(self) -> 'Transport':" in renamed
+    assert "from pkg.modes import Transport\n" in renamed
+    assert "return Transport.__registry__['tcp']" in renamed
+    assert "from other.modes import TransportDeclaration" in renamed
+    assert "return TransportDeclaration.count" in renamed
+
+
+def test_hoist_forward_bases_splice_append_prune_and_expr_spans() -> None:
+    src = (
+        "from __future__ import annotations\n"
+        "from abc import ABC\n"
+        "from typing import TYPE_CHECKING\n"
+        "\n"
+        "if TYPE_CHECKING:\n"
+        "    from pkg.types import OnlyTypingBase, UnusedProto\n"
+        "\n"
+        "class Domain(ABC):\n"
+        "    pass\n"
+        "\n"
+        "_HELPER_TAG = 'ok'\n"
+        "\n"
+        "class LaterMixin:\n"
+        "    TAG = _HELPER_TAG\n"
+    )
+    assert splice_base_into_class_header(src, "Domain", "OnlyTypingBase") is None
+
+    spliced = splice_base_into_class_header(src, "Domain", "LaterMixin")
+    assert spliced
+    assert spliced.index("_HELPER_TAG = 'ok'") < spliced.index("class LaterMixin:")
+    assert spliced.index("class LaterMixin:") < spliced.index("class Domain(LaterMixin, ABC):")
+
+    with_members = append_class_members(
+        spliced,
+        "Domain",
+        ["def label(self) -> str:\n    return self.TAG"],
+    )
+    assert with_members
+    assert "pass" not in with_members
+    assert "    def label(self) -> str:\n        return self.TAG" in with_members
+
+    pruned = prune_imported_symbols(
+        with_members,
+        {("pkg.types", "OnlyTypingBase"), ("pkg.types", "UnusedProto")},
+        current_module="pkg.domain",
+    )
+    assert "TYPE_CHECKING" not in pruned
+
+    tree = ast.parse("result = alpha + beta\n")
+    binop = tree.body[0].value  # type: ignore[attr-defined]
+    replaced = replace_ast_expr_spans(
+        "result = alpha + beta\n",
+        [
+            (
+                binop.lineno,
+                binop.col_offset,
+                binop.end_lineno or 1,
+                binop.end_col_offset or 21,
+                "gamma",
+            )
+        ],
+    )
+    assert replaced == "result = gamma\n"
+    assert (
+        hoist_forward_base_declarations("class A:\n    pass\nclass B:\n    ref = A\n", "A", "B")
+        is None
+    )

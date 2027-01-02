@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import ast
 import io
+import re
+import textwrap
 import tokenize
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 from .imports import resolve_imports
@@ -67,6 +69,38 @@ def apply_line_span_edits(
     if validate_syntax:
         ast.parse(rendered)
     return rendered
+
+
+def replace_ast_expr_spans(
+    source: str,
+    replacements: Sequence[tuple[int, int, int, int, str]],
+    *,
+    validate_syntax: bool = True,
+) -> str:
+    """Apply non-overlapping ``(start_ln, start_byte_col, end_ln, end_byte_col, text)`` edits."""
+    if not replacements:
+        return source
+    lines = source.splitlines(keepends=True)
+    line_starts = [0]
+    for line in lines:
+        line_starts.append(line_starts[-1] + len(line))
+    spans: list[tuple[int, int, str]] = []
+    for s_ln, s_col, e_ln, e_col, rep_txt in replacements:
+        s_line_bytes = lines[s_ln - 1].encode("utf-8")
+        e_line_bytes = lines[e_ln - 1].encode("utf-8")
+        s_idx = line_starts[s_ln - 1] + len(s_line_bytes[:s_col].decode("utf-8"))
+        e_idx = line_starts[e_ln - 1] + len(e_line_bytes[:e_col].decode("utf-8"))
+        spans.append((s_idx, e_idx, rep_txt))
+    spans.sort(key=lambda item: (-item[0], -item[1]))
+    out = source
+    last_start = len(out) + 1
+    for s_idx, e_idx, rep_txt in spans:
+        if e_idx <= last_start:
+            out = out[:s_idx] + rep_txt + out[e_idx:]
+            last_start = s_idx
+    if validate_syntax:
+        ast.parse(out)
+    return out
 
 
 class _HeaderScanner(ast.NodeVisitor):
@@ -177,13 +211,50 @@ def ensure_module_imports(
     return rendered
 
 
+def _compute_top_level_insertion_line(
+    tree: ast.Module,
+    after_imports_line: int,
+    *,
+    before_symbols: frozenset[str],
+    after_module_constants: bool,
+) -> int:
+    if not before_symbols and not after_module_constants:
+        return after_imports_line
+    extractor = _TopDefinedSymbolsExtractor({})
+    const_checker = _TopModuleConstantChecker()
+    insert_at = after_imports_line
+    past_constants = False
+    for stmt in tree.body:
+        end_ln = _stmt_end_lineno(stmt)
+        if end_ln <= after_imports_line:
+            continue
+        is_imp, defined = extractor.inspect(stmt)
+        if is_imp:
+            if not past_constants:
+                insert_at = end_ln
+            continue
+        start_ln = _stmt_start_lineno(stmt)
+        if before_symbols and (before_symbols & set(defined)):
+            return max(after_imports_line, start_ln - 1)
+        if after_module_constants and not past_constants:
+            if const_checker.is_constant_stmt(stmt):
+                insert_at = end_ln
+            else:
+                past_constants = True
+                if not before_symbols:
+                    return max(after_imports_line, start_ln - 1)
+    return insert_at
+
+
 def insert_top_level_declarations(
     source: str,
     declarations: Sequence[str],
     *,
+    before_symbols: Iterable[str] = (),
+    after_module_constants: bool = False,
     validate_syntax: bool = True,
 ) -> str:
-    """Insert formatted top-level declaration blocks immediately after the module import header."""
+    """Insert formatted top-level declaration blocks after imports or before target symbols."""
     clean_decls = [decl.rstrip() for decl in declarations if decl.strip()]
     if not clean_decls:
         return source
@@ -191,9 +262,18 @@ def insert_top_level_declarations(
     scanner = _HeaderScanner()
     scanner.scan(tree)
     lines = source.splitlines()
-    insert_at = scanner.after_imports_line
+    insert_at = _compute_top_level_insertion_line(
+        tree,
+        scanner.after_imports_line,
+        before_symbols=frozenset(s for s in before_symbols if s),
+        after_module_constants=after_module_constants,
+    )
     block = "\n\n\n".join(clean_decls)
-    prefix_blank = ["", ""] if insert_at > 0 else []
+    prefix_blank = (
+        ["", ""]
+        if insert_at > 0 and lines[insert_at - 1].strip()
+        else ([""] if insert_at > 0 and (insert_at < 2 or lines[insert_at - 2].strip()) else [])
+    )
     suffix_blank = ["", ""] if insert_at < len(lines) and lines[insert_at].strip() else []
     insertion = [*prefix_blank, *block.splitlines(), *suffix_blank]
     lines[insert_at:insert_at] = insertion
@@ -395,6 +475,19 @@ _TRIPLE_SINGLE = "'" * 3
 _QUOTE_PREFIXES: tuple[str, ...] = ('"""', _TRIPLE_SINGLE, '"', "'")
 _SIMPLE_QUOTES: tuple[str, ...] = ('"', "'")
 _TOKEN_RENAME_TYPES: frozenset[int] = frozenset({tokenize.NAME, tokenize.STRING})
+
+
+class _FunctionDefPairMixin(ast.NodeVisitor):
+    """Route ``visit_FunctionDef`` and ``visit_AsyncFunctionDef`` to ``_visit_fn``."""
+
+    def _visit_fn(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        del node
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._visit_fn(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._visit_fn(node)
 
 
 class _SingleNodeExtractor(ast.NodeVisitor):
@@ -735,12 +828,23 @@ def _stored_target_names(target: ast.AST) -> list[str]:
     return names
 
 
+def _never_ignore_import_alias(node: ast.ImportFrom, alias: ast.alias) -> bool:
+    del node, alias
+    return False
+
+
 class _LocalBindingCollector(ast.NodeVisitor):
     """Collect local bindings and ``global`` declarations inside one lexical scope."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        ignored_import_alias: Callable[
+            [ast.ImportFrom, ast.alias], bool
+        ] = _never_ignore_import_alias,
+    ) -> None:
         self.bound: set[str] = set()
         self.globals_declared: set[str] = set()
+        self._ignored_import_alias = ignored_import_alias
 
     def _record_target(self, target: ast.AST) -> None:
         self.bound.update(_stored_target_names(target))
@@ -812,7 +916,7 @@ class _LocalBindingCollector(ast.NodeVisitor):
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         for alias in node.names:
-            if alias.name != "*":
+            if alias.name != "*" and not self._ignored_import_alias(node, alias):
                 self.bound.add(alias.asname or alias.name)
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
@@ -844,8 +948,9 @@ def _scope_shadows_symbol(
     arg_names: Iterable[str],
     body: Sequence[ast.AST],
     symbol: str,
+    ignored_import_alias: Callable[[ast.ImportFrom, ast.alias], bool] = _never_ignore_import_alias,
 ) -> bool:
-    collector = _LocalBindingCollector()
+    collector = _LocalBindingCollector(ignored_import_alias)
     collector.bound.update(arg_names)
     for item in body:
         collector.visit(item)
@@ -854,7 +959,21 @@ def _scope_shadows_symbol(
     return symbol in collector.bound
 
 
-class _ModuleSymbolRenamePlanner(ast.NodeVisitor):
+class _CharColumnRenamePlanner(ast.NodeVisitor):
+    """Shared token-position and UTF-8 column index state for AST rename planners."""
+
+    def __init__(self, source_lines: Sequence[str]) -> None:
+        self.lines = source_lines
+        self.pos_edits: dict[tuple[int, int, str], str] = {}
+        self.line_edits: dict[tuple[int, str], str] = {}
+
+    def _char_col(self, lineno: int, byte_col: int) -> int:
+        if 1 <= lineno <= len(self.lines):
+            return _byte_col_to_char_col(self.lines[lineno - 1], byte_col)
+        return byte_col
+
+
+class _ModuleSymbolRenamePlanner(_CharColumnRenamePlanner):
     """Plan lexical-scope-aware identifier and factory string renames for a module symbol."""
 
     def __init__(
@@ -870,7 +989,7 @@ class _ModuleSymbolRenamePlanner(ast.NodeVisitor):
         current_module: str,
         is_package_init: bool,
     ) -> None:
-        self.lines = source_lines
+        super().__init__(source_lines)
         self.old_name = old_name
         self.new_name = new_name
         self.module_aliases = module_aliases
@@ -879,15 +998,31 @@ class _ModuleSymbolRenamePlanner(ast.NodeVisitor):
         self.restrict_import_modules = restrict_import_modules
         self.current_module = current_module
         self.is_package_init = is_package_init
-        self.pos_edits: dict[tuple[int, int, str], str] = {}
-        self.line_edits: dict[tuple[int, str], str] = {}
+        self._word_pat = re.compile(rf"\b{re.escape(old_name)}\b")
         self._shadow_depth: int = 0
         self._top_level: bool = True
 
-    def _char_col(self, lineno: int, byte_col: int) -> int:
-        if 1 <= lineno <= len(self.lines):
-            return _byte_col_to_char_col(self.lines[lineno - 1], byte_col)
-        return byte_col
+    def _is_renamed_direct_import_alias(self, node: ast.ImportFrom, alias: ast.alias) -> bool:
+        if alias.name != self.old_name or bool(alias.asname):
+            return False
+        return self._import_module_matches(node)
+
+    def _record_annotation_strings(self, expr: ast.expr) -> None:
+        if self._shadow_depth != 0:
+            return
+        for sub in ast.walk(expr):
+            s_val, lineno, byte_col = _string_const_info(sub)
+            if not s_val or not self._word_pat.search(s_val):
+                continue
+            if not (1 <= lineno <= len(self.lines)):
+                continue
+            line_txt = self.lines[lineno - 1]
+            col = _byte_col_to_char_col(line_txt, byte_col)
+            replaced = self._word_pat.sub(self.new_name, s_val)
+            for quote in _SIMPLE_QUOTES:
+                raw_tok = f"{quote}{s_val}{quote}"
+                if line_txt[col : col + len(raw_tok)] == raw_tok:
+                    self.pos_edits[(lineno, col, raw_tok)] = _quote_matching(raw_tok, replaced)
 
     def _can_edit_top_decl(self, was_top: bool) -> bool:
         return was_top and self.include_declarations
@@ -940,7 +1075,7 @@ class _ModuleSymbolRenamePlanner(ast.NodeVisitor):
             if alias.name == self.old_name and mod_matches:
                 col = self._char_col(alias.lineno, alias.col_offset)
                 self.pos_edits[(alias.lineno, col, self.old_name)] = self.new_name
-                if alias.asname == self.old_name:
+                if alias.asname == self.old_name and self._top_level:
                     self._shadow_depth += 1
             elif not mod_matches and (alias.asname or alias.name) == self.old_name:
                 if self._top_level:
@@ -975,12 +1110,19 @@ class _ModuleSymbolRenamePlanner(ast.NodeVisitor):
         fn_args = _argument_nodes(node.args)
         for fn_arg in fn_args:
             if fn_arg.annotation:
+                self._record_annotation_strings(fn_arg.annotation)
                 self.visit(fn_arg.annotation)
         if node.returns:
+            self._record_annotation_strings(node.returns)
             self.visit(node.returns)
         if edit_decl and node.name == self.old_name:
             self.line_edits[(node.lineno, self.old_name)] = self.new_name
-        shadows = _scope_shadows_symbol((a.arg for a in fn_args), node.body, self.old_name)
+        shadows = _scope_shadows_symbol(
+            (a.arg for a in fn_args),
+            node.body,
+            self.old_name,
+            self._is_renamed_direct_import_alias,
+        )
         if shadows:
             self._shadow_depth += 1
         self._top_level = False
@@ -1071,6 +1213,13 @@ class _ModuleSymbolRenamePlanner(ast.NodeVisitor):
         for tgt in node.targets:
             self.visit(tgt)
         self.visit(node.value)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        self.visit(node.target)
+        self._record_annotation_strings(node.annotation)
+        self.visit(node.annotation)
+        if node.value:
+            self.visit(node.value)
 
 
 def _targets_include_dunder_all(targets: Sequence[ast.expr]) -> bool:
@@ -1165,7 +1314,7 @@ class _OwnerBodyStmtInspector(_SingleNodeExtractor):
                     self.planner.record_class_target_or_slots(info, node.value)
 
 
-class _MemberRenamePlanner(ast.NodeVisitor):
+class _MemberRenamePlanner(_CharColumnRenamePlanner):
     """Plan AST-guided renames of class members, attribute accesses, and keyword arguments."""
 
     def __init__(
@@ -1179,21 +1328,14 @@ class _MemberRenamePlanner(ast.NodeVisitor):
         restrict_attr_lines: bool,
         keyword_callees: frozenset[str],
     ) -> None:
-        self.lines = source_lines
+        super().__init__(source_lines)
         self.old_member = old_member
         self.new_member = new_member
         self.owner_classes = owner_classes
         self.target_attr_lines = target_attr_lines
         self.restrict_attr_lines = restrict_attr_lines
         self.keyword_callees = keyword_callees
-        self.pos_edits: dict[tuple[int, int, str], str] = {}
-        self.line_edits: dict[tuple[int, str], str] = {}
         self._in_owner_class: bool = False
-
-    def _char_col(self, lineno: int, byte_col: int) -> int:
-        if 1 <= lineno <= len(self.lines):
-            return _byte_col_to_char_col(self.lines[lineno - 1], byte_col)
-        return byte_col
 
     def _record_member_str(self, node: ast.AST) -> None:
         _record_constant_rename(self.lines, node, self.old_member, self.new_member, self.pos_edits)
@@ -1447,7 +1589,7 @@ def _is_single_factory_call(expr: ast.expr | None) -> bool:
     return any(_short_callee_name(c.func) in _SINGLE_CLASS_CALLEES for c in _as_calls(expr))
 
 
-class _TopClassRemovalStmtVisitor(_SingleNodeExtractor):
+class _TopClassRemovalStmtVisitor(_FunctionDefPairMixin, _SingleNodeExtractor):
     """Collect ``LineSpanEdit`` deletions for removed explicit or dynamic nominal classes."""
 
     def __init__(
@@ -1472,12 +1614,6 @@ class _TopClassRemovalStmtVisitor(_SingleNodeExtractor):
         if _is_removed_registered_function(node, self.removed):
             start, end = self._span(node)
             self.edits.append(LineSpanEdit(start, end, ""))
-
-    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-        self._visit_fn(node)
-
-    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-        self._visit_fn(node)
 
     def visit_Assign(self, node: ast.Assign) -> None:
         start, end = self._span(node)
@@ -1537,7 +1673,688 @@ def remove_nominal_classes(
         visitor.visit(stmt)
     if not visitor.edits:
         return source
-    return apply_line_span_edits(source, visitor.edits, validate_syntax=validate_syntax)
+    after = apply_line_span_edits(source, visitor.edits, validate_syntax=validate_syntax)
+    if prune_empty_type_checking:
+        remaining_loads = _collect_loaded_names(ast.parse(after), frozenset())
+        if "TYPE_CHECKING" not in remaining_loads:
+            return prune_imported_symbols(
+                after,
+                (("typing", "TYPE_CHECKING"), ("typing_extensions", "TYPE_CHECKING")),
+                prune_empty_type_checking=False,
+                validate_syntax=validate_syntax,
+            )
+    return after
+
+
+class _TopModuleConstantChecker(_SingleNodeExtractor):
+    """Identify module-level non-class-factory constant/type-alias statements."""
+
+    def __init__(self) -> None:
+        self.is_const: bool = False
+
+    def is_constant_stmt(self, stmt: ast.stmt) -> bool:
+        self.is_const = False
+        self.visit(stmt)
+        return self.is_const
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        if _is_single_factory_call(node.value):
+            return
+        for call in _as_calls(node.value):
+            if _short_callee_name(call.func) in (_BATCH_DICT_CALLEES | _BATCH_SEQ_CALLEES):
+                return
+        self.is_const = True
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        if not _is_single_factory_call(node.value):
+            self.is_const = True
+
+
+class _EmptyTypeCheckingPruner(_SingleNodeExtractor):
+    """Collect deletions for empty top-level ``if TYPE_CHECKING:`` blocks."""
+
+    def __init__(self) -> None:
+        self.edits: list[LineSpanEdit] = []
+
+    def visit_If(self, node: ast.If) -> None:
+        if node.orelse:
+            return
+        is_tc = ast.unparse(node.test).rsplit(".", 1)[-1] == "TYPE_CHECKING"
+        if is_tc and _is_empty_placeholder_body(node.body):
+            self.edits.append(LineSpanEdit(_stmt_start_lineno(node), _stmt_end_lineno(node), ""))
+
+
+def _prune_empty_type_checking_blocks(source: str, *, validate_syntax: bool = True) -> str:
+    tree = ast.parse(source)
+    pruner = _EmptyTypeCheckingPruner()
+    for stmt in tree.body:
+        pruner.visit(stmt)
+    if not pruner.edits:
+        return source
+    after = apply_line_span_edits(source, pruner.edits, validate_syntax=validate_syntax)
+    remaining_loads = _collect_loaded_names(ast.parse(after), frozenset())
+    if "TYPE_CHECKING" not in remaining_loads:
+        return prune_imported_symbols(
+            after,
+            (("typing", "TYPE_CHECKING"), ("typing_extensions", "TYPE_CHECKING")),
+            prune_empty_type_checking=False,
+            validate_syntax=validate_syntax,
+        )
+    return after
+
+
+class _ImportFromSymbolPruner(ast.NodeVisitor):
+    """Prune ``(resolved_module, symbol)`` aliases from ``from ... import ...`` statements."""
+
+    def __init__(
+        self,
+        pruned_pairs: frozenset[tuple[str, str]],
+        *,
+        current_module: str,
+        is_package_init: bool,
+    ) -> None:
+        self.pruned_pairs = pruned_pairs
+        self.current_module = current_module
+        self.is_package_init = is_package_init
+        self.edits: dict[tuple[int, int], LineSpanEdit] = {}
+        self._suite_len: int = 0
+
+    def _visit_suite(self, stmts: Sequence[ast.stmt]) -> None:
+        prev_len = self._suite_len
+        self._suite_len = len(stmts)
+        for stmt in stmts:
+            self.visit(stmt)
+        self._suite_len = prev_len
+
+    def visit_Module(self, node: ast.Module) -> None:
+        prev_len = self._suite_len
+        self._suite_len = 0
+        for stmt in node.body:
+            self.visit(stmt)
+        self._suite_len = prev_len
+
+    def visit_If(self, node: ast.If) -> None:
+        self._visit_suite(node.body)
+        self._visit_suite(node.orelse)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._visit_suite(node.body)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._visit_suite(node.body)
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        self._visit_suite(node.body)
+
+    def visit_Try(self, node: ast.Try) -> None:
+        self._visit_suite(node.body)
+        for handler in node.handlers:
+            self._visit_suite(handler.body)
+        self._visit_suite(node.orelse)
+        self._visit_suite(node.finalbody)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        raw_mod = node.module or ""
+        abs_mod = (
+            _resolve_relative_import(self.current_module, self.is_package_init, node.level, raw_mod)
+            if node.level > 0 and self.current_module
+            else raw_mod
+        )
+        kept = [a for a in node.names if (abs_mod, a.name) not in self.pruned_pairs]
+        if len(kept) == len(node.names):
+            return
+        start = node.lineno
+        end = _stmt_end_lineno(node)
+        indent = " " * node.col_offset
+        if not kept:
+            rep = f"{indent}pass" if self._suite_len == 1 else ""
+            self.edits[(start, end)] = LineSpanEdit(start, end, rep)
+            return
+        rebuilt = ast.fix_missing_locations(
+            ast.ImportFrom(module=node.module, names=kept, level=node.level)
+        )
+        self.edits[(start, end)] = LineSpanEdit(start, end, f"{indent}{ast.unparse(rebuilt)}")
+
+
+def prune_imported_symbols(
+    source: str,
+    pruned_pairs: Iterable[tuple[str, str]],
+    *,
+    current_module: str = "",
+    is_package_init: bool = False,
+    prune_empty_type_checking: bool = True,
+    validate_syntax: bool = True,
+) -> str:
+    """Remove ``(source_module, symbol_name)`` bindings from ``from ... import ...`` statements."""
+    active_pairs = frozenset(pruned_pairs)
+    if not active_pairs:
+        return source
+    tree = ast.parse(source)
+    pruner = _ImportFromSymbolPruner(
+        active_pairs,
+        current_module=current_module,
+        is_package_init=is_package_init,
+    )
+    pruner.visit(tree)
+    if not pruner.edits:
+        return source
+    after = apply_line_span_edits(
+        source,
+        list(pruner.edits.values()),
+        validate_syntax=validate_syntax,
+    )
+    if prune_empty_type_checking:
+        return _prune_empty_type_checking_blocks(after, validate_syntax=validate_syntax)
+    return after
+
+
+class _ClassDefLookup(ast.NodeVisitor):
+    """Locate an ``ast.ClassDef`` by name and optional 1-indexed ``lineno``."""
+
+    def __init__(self, class_name: str, lineno: int) -> None:
+        self.class_name = class_name
+        self.lineno = lineno
+        self.exact: list[ast.ClassDef] = []
+        self.first: list[ast.ClassDef] = []
+        self._top_probe: bool = False
+
+    def matches(self, tree: ast.Module) -> list[ast.ClassDef]:
+        for stmt in tree.body:
+            self._check_top(stmt)
+            if self.exact:
+                return self.exact[:1]
+        if self.first and self.lineno <= 0:
+            return self.first[:1]
+        self.visit(tree)
+        return self.exact[:1] if self.exact else self.first[:1]
+
+    def _check_top(self, stmt: ast.stmt) -> None:
+        self._top_probe = True
+        self.visit(stmt)
+        self._top_probe = False
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        if node.name == self.class_name:
+            if not self.first:
+                self.first.append(node)
+            if self.lineno <= 0 or node.lineno == self.lineno:
+                if not self.exact:
+                    self.exact.append(node)
+        if not self._top_probe:
+            for child in node.body:
+                self.visit(child)
+
+
+def find_class_def(
+    tree: ast.Module,
+    class_name: str,
+    *,
+    lineno: int = 0,
+) -> ast.ClassDef | None:
+    """Locate ``class_name`` inside ``tree`` (preferring ``lineno`` when > 0)."""
+    found = _ClassDefLookup(class_name, lineno).matches(tree)
+    return found[0] if found else None
+
+
+def first_class_body_lineno(cls_node: ast.ClassDef) -> int:
+    """Return the decorator-inclusive 1-indexed start line of ``cls_node``'s first statement."""
+    return _stmt_start_lineno(cls_node.body[0])
+
+
+def _extract_trailing_line_comment(line_text: str) -> str:
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(line_text).readline):
+            if tok.type == tokenize.COMMENT:
+                return f"  {tok.string}"
+    except tokenize.TokenError:
+        return ""
+    return ""
+
+
+def _class_keyword_clauses(cls_node: ast.ClassDef) -> list[str]:
+    return [
+        f"{kw.arg}={ast.unparse(kw.value)}" if kw.arg else f"**{ast.unparse(kw.value)}"
+        for kw in cls_node.keywords
+    ]
+
+
+def format_class_header_edit(
+    source_lines: Sequence[str],
+    cls_node: ast.ClassDef,
+    new_bases: Sequence[str],
+    *,
+    keywords: Sequence[str] | None = None,
+    class_name: str = "",
+) -> LineSpanEdit:
+    """Build a ``LineSpanEdit`` replacing ``cls_node``'s base/keyword header cleanly."""
+    target_name = class_name or cls_node.name
+    kw_parts = _class_keyword_clauses(cls_node) if keywords is None else list(keywords)
+    header_args = [*(b for b in new_bases if b), *(k for k in kw_parts if k)]
+    suffix = f"({', '.join(header_args)})" if header_args else ""
+    indent = " " * cls_node.col_offset
+    body_start = first_class_body_lineno(cls_node)
+    if body_start <= cls_node.lineno:
+        suite_txt = "; ".join(ast.unparse(st) for st in cls_node.body)
+        end_ln = _stmt_end_lineno(cls_node)
+        return LineSpanEdit(
+            cls_node.lineno,
+            end_ln,
+            f"{indent}class {target_name}{suffix}: {suite_txt}",
+        )
+    header_end = body_start - 1
+    same_line_header = cls_node.lineno == header_end
+    in_line_bounds = 1 <= cls_node.lineno <= len(source_lines)
+    comment = (
+        _extract_trailing_line_comment(source_lines[cls_node.lineno - 1])
+        if same_line_header and in_line_bounds
+        else ""
+    )
+    return LineSpanEdit(
+        cls_node.lineno,
+        header_end,
+        f"{indent}class {target_name}{suffix}:{comment}",
+    )
+
+
+def rewrite_class_header_bases(
+    source: str,
+    class_name: str,
+    new_bases: Sequence[str],
+    *,
+    lineno: int = 0,
+    keywords: Sequence[str] | None = None,
+    class_rename: str = "",
+    validate_syntax: bool = True,
+) -> str:
+    """Rewrite ``class_name``'s base list and optional keywords while preserving body."""
+    tree = ast.parse(source)
+    found = _ClassDefLookup(class_name, lineno).matches(tree)
+    if not found:
+        return source
+    edit = format_class_header_edit(
+        source.splitlines(),
+        found[0],
+        new_bases,
+        keywords=keywords,
+        class_name=class_rename,
+    )
+    return apply_line_span_edits(source, [edit], validate_syntax=validate_syntax)
+
+
+class _TopClassIndexFinder(_SingleNodeExtractor):
+    """Check whether a top-level statement is ``class <target_name>:``."""
+
+    def __init__(self, target_name: str) -> None:
+        self.target_name = target_name
+        self.matched_nodes: list[ast.ClassDef] = []
+
+    def matches(self, stmt: ast.stmt) -> list[ast.ClassDef]:
+        self.matched_nodes = []
+        self.visit(stmt)
+        return self.matched_nodes
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        if node.name == self.target_name:
+            self.matched_nodes.append(node)
+
+
+class _TypeCheckingGuardChecker(_SingleNodeExtractor):
+    """Identify ``if TYPE_CHECKING:`` statements and future-annotations imports."""
+
+    def __init__(self) -> None:
+        self.is_type_checking: bool = False
+        self.is_future_annotations: bool = False
+
+    def inspect(self, stmt: ast.stmt) -> tuple[bool, bool]:
+        self.is_type_checking = False
+        self.is_future_annotations = False
+        self.visit(stmt)
+        return (self.is_type_checking, self.is_future_annotations)
+
+    def visit_If(self, node: ast.If) -> None:
+        if ast.unparse(node.test).rsplit(".", 1)[-1] == "TYPE_CHECKING":
+            self.is_type_checking = True
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        if node.module == "__future__":
+            self.is_future_annotations = any(a.name == "annotations" for a in node.names)
+
+
+class _HoistableTopStmtClassifier(_SingleNodeExtractor):
+    """Determine whether a top-level statement is safe to hoist and collect its bound names."""
+
+    def __init__(self) -> None:
+        self.hoistable: bool = False
+        self.bound_names: set[str] = set()
+
+    def classify(self, stmt: ast.stmt) -> tuple[bool, set[str]]:
+        self.hoistable = False
+        self.bound_names = set()
+        if _TypeCheckingGuardChecker().inspect(stmt)[0]:
+            return (False, set())
+        self.visit(stmt)
+        if not self.hoistable and stmt.__class__.__name__ == "TypeAlias":
+            self.hoistable = True
+            for sub in ast.iter_child_nodes(stmt):
+                info = _name_info(sub)
+                if info.is_name:
+                    self.bound_names.add(info.ident)
+                    break
+        return (self.hoistable, set(self.bound_names))
+
+    def _bind_def(self, node: ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        self.hoistable = True
+        self.bound_names.add(node.name)
+        for dec in node.decorator_list:
+            for arg in _register_decorator_args(dec)[:2]:
+                s_val = _string_const_info(arg)[0]
+                if s_val:
+                    self.bound_names.add(s_val)
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        self._bind_def(node)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._bind_def(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._bind_def(node)
+
+    def visit_Import(self, node: ast.Import) -> None:
+        self.hoistable = True
+        for alias in node.names:
+            self.bound_names.add(alias.asname or alias.name.split(".", 1)[0])
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        self.hoistable = True
+        for alias in node.names:
+            if alias.name != "*":
+                self.bound_names.add(alias.asname or alias.name)
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        self.hoistable = True
+        for tgt in node.targets:
+            self.bound_names.update(_stored_target_names(tgt))
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        self.hoistable = True
+        self.bound_names.update(_stored_target_names(node.target))
+
+    def generic_visit(self, node: ast.AST) -> None:
+        collector = _LocalBindingCollector()
+        collector.visit(node)
+        self.bound_names.update(collector.bound)
+
+
+class _EagerEvalLoadCollector(_FunctionDefPairMixin):
+    """Collect names eagerly evaluated at module definition time (skipping function bodies)."""
+
+    def __init__(self, *, postponed_annotations: bool) -> None:
+        self.postponed_annotations = postponed_annotations
+        self.loaded: set[str] = set()
+
+    def collect(self, node: ast.AST) -> set[str]:
+        self.loaded = set()
+        self.visit(node)
+        return set(self.loaded)
+
+    def visit_Name(self, node: ast.Name) -> None:
+        if _name_info(node).is_load:
+            self.loaded.add(node.id)
+
+    def _visit_fn(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        for dec in node.decorator_list:
+            self.visit(dec)
+        for default in (*node.args.defaults, *(d for d in node.args.kw_defaults if d)):
+            self.visit(default)
+        if not self.postponed_annotations:
+            if node.returns:
+                self.visit(node.returns)
+            for arg in _argument_nodes(node.args):
+                if arg.annotation:
+                    self.visit(arg.annotation)
+
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        for default in (*node.args.defaults, *(d for d in node.args.kw_defaults if d)):
+            self.visit(default)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        self.visit(node.target)
+        if node.value:
+            self.visit(node.value)
+        if not self.postponed_annotations:
+            self.visit(node.annotation)
+
+
+def hoist_forward_base_declarations(
+    source: str,
+    class_name: str,
+    base_exprs: str | Sequence[str],
+    *,
+    validate_syntax: bool = True,
+) -> str | None:
+    """Hoist acyclic later same-module declarations needed by ``base_exprs``."""
+    expr_list = (base_exprs,) if base_exprs == str(base_exprs) else tuple(base_exprs)
+    active_exprs = [e for e in expr_list if e.strip()]
+    if not active_exprs:
+        return source
+    tree = ast.parse(source)
+    finder = _TopClassIndexFinder(class_name)
+    cls_idx = -1
+    cls_nodes: list[ast.ClassDef] = []
+    for idx, stmt in enumerate(tree.body):
+        matched = finder.matches(stmt)
+        if matched:
+            cls_idx = idx
+            cls_nodes = matched
+            break
+    if cls_idx < 0:
+        return None
+
+    base_names: set[str] = set()
+    for expr_txt in active_exprs:
+        try:
+            expr_ast = ast.parse(expr_txt, mode="eval")
+        except SyntaxError:
+            return None
+        for sub in ast.walk(expr_ast):
+            info = _name_info(sub)
+            if info.is_load:
+                base_names.add(info.ident)
+    if not base_names:
+        return source
+
+    classifier = _HoistableTopStmtClassifier()
+    tc_checker = _TypeCheckingGuardChecker()
+    classified = [classifier.classify(st) for st in tree.body]
+    stmt_hoistable = [item[0] for item in classified]
+    stmt_defs = [item[1] for item in classified]
+
+    runtime_before: set[str] = set()
+    for defs in stmt_defs[:cls_idx]:
+        runtime_before.update(defs)
+    unresolved = base_names - runtime_before
+    if not unresolved:
+        return source
+
+    tc_defs: set[str] = set()
+    postponed = False
+    for st in tree.body:
+        is_tc, is_future_ann = tc_checker.inspect(st)
+        postponed = postponed or is_future_ann
+        if is_tc:
+            tc_collector = _LocalBindingCollector()
+            for child in ast.iter_child_nodes(st):
+                tc_collector.visit(child)
+            tc_defs.update(tc_collector.bound)
+
+    later_indices = [
+        idx for idx in range(cls_idx + 1, len(tree.body)) if stmt_defs[idx] & unresolved
+    ]
+    later_covered: set[str] = set()
+    for idx in later_indices:
+        later_covered.update(stmt_defs[idx])
+    still_missing = unresolved - later_covered
+    if still_missing & tc_defs:
+        return None
+    if not later_indices:
+        return source
+
+    load_collector = _EagerEvalLoadCollector(postponed_annotations=postponed)
+    to_hoist: set[int] = set(later_indices)
+    changed = True
+    while changed:
+        changed = False
+        if cls_idx in to_hoist:
+            return None
+        for h_idx in sorted(to_hoist):
+            if not stmt_hoistable[h_idx]:
+                return None
+            h_stmt = tree.body[h_idx]
+            loads = load_collector.collect(h_stmt) - stmt_defs[h_idx]
+            for k in range(cls_idx, h_idx):
+                if k not in to_hoist and (stmt_defs[k] & loads):
+                    if k == cls_idx:
+                        return None
+                    to_hoist.add(k)
+                    changed = True
+
+    src_lines = source.splitlines()
+    cls_first = _stmt_start_lineno(cls_nodes[0])
+    blocks: list[str] = []
+    removals: list[LineSpanEdit] = []
+    for h_idx in sorted(to_hoist):
+        h_stmt = tree.body[h_idx]
+        h_first = _stmt_start_lineno(h_stmt)
+        h_end = _stmt_end_lineno(h_stmt)
+        blocks.append("\n".join(src_lines[h_first - 1 : h_end]))
+        removals.append(LineSpanEdit(h_first, h_end, ""))
+    trimmed = apply_line_span_edits(source, removals, validate_syntax=False)
+    t_lines = trimmed.splitlines()
+    insert_lines = [*("\n\n".join(blocks).splitlines()), "", ""]
+    t_lines[cls_first - 1 : cls_first - 1] = insert_lines
+    hoisted = "\n".join(t_lines) + ("\n" if source.endswith("\n") else "")
+    if validate_syntax:
+        ast.parse(hoisted)
+    return hoisted
+
+
+_ABC_TAIL_BASES: frozenset[str] = frozenset({"ABC", "abc.ABC"})
+
+
+def splice_base_into_class_header(
+    source: str,
+    class_name: str,
+    new_base_expr: str,
+    *,
+    position: str = "before_abc",
+    validate_syntax: bool = True,
+) -> str | None:
+    """Hoist forward declarations for ``new_base_expr`` and splice into ``class_name``."""
+    clean_base = new_base_expr.strip()
+    if not clean_base:
+        return source
+    hoisted_list = [
+        hoist_forward_base_declarations(
+            source, class_name, (clean_base,), validate_syntax=validate_syntax
+        )
+    ]
+    if not hoisted_list[0]:
+        return None
+    working = hoisted_list[0]
+    tree = ast.parse(working)
+    found = _TopClassIndexFinder(class_name)
+    cls_nodes: list[ast.ClassDef] = []
+    for stmt in tree.body:
+        cls_nodes = found.matches(stmt)
+        if cls_nodes:
+            break
+    if not cls_nodes:
+        return None
+    cls_node = cls_nodes[0]
+    existing = [ast.unparse(b) for b in cls_node.bases]
+    if clean_base in existing:
+        return working
+    if position == "left":
+        ordered_bases = [clean_base, *existing]
+    elif position == "right":
+        ordered_bases = [*existing, clean_base]
+    else:
+        ordered_bases = [
+            *(b for b in existing if b not in _ABC_TAIL_BASES),
+            clean_base,
+            *(b for b in existing if b in _ABC_TAIL_BASES),
+        ]
+    return rewrite_class_header_bases(
+        working,
+        class_name,
+        ordered_bases,
+        lineno=cls_node.lineno,
+        validate_syntax=validate_syntax,
+    )
+
+
+def _indent_member_block(block: str, body_indent: str) -> str:
+    dedented = textwrap.dedent(block).strip("\n")
+    if not dedented.strip():
+        return ""
+    return "\n".join(f"{body_indent}{ln}" if ln.strip() else "" for ln in dedented.splitlines())
+
+
+def append_class_members(
+    source: str,
+    class_name: str,
+    member_blocks: Sequence[str],
+    *,
+    lineno: int = 0,
+    validate_syntax: bool = True,
+) -> str | None:
+    """Append formatted member declaration blocks to ``class_name``'s suite."""
+    tree = ast.parse(source)
+    found = _ClassDefLookup(class_name, lineno).matches(tree)
+    if not found:
+        return None
+    cls_node = found[0]
+    body_indent = " " * (cls_node.col_offset + 4)
+    normalized = [
+        rendered for blk in member_blocks if (rendered := _indent_member_block(blk, body_indent))
+    ]
+    if not normalized:
+        return source
+    joined_members = "\n\n".join(normalized)
+    placeholder_checker = _PlaceholderStmtChecker()
+    if first_class_body_lineno(cls_node) <= cls_node.lineno:
+        c_indent = " " * cls_node.col_offset
+        header_args = [
+            *(ast.unparse(b) for b in cls_node.bases),
+            *_class_keyword_clauses(cls_node),
+        ]
+        b_clause = f"({', '.join(header_args)})" if header_args else ""
+        kept = [
+            _indent_member_block(ast.unparse(st), body_indent)
+            for st in cls_node.body
+            if not placeholder_checker.of(st)
+        ]
+        full = "\n".join([f"{c_indent}class {cls_node.name}{b_clause}:", *kept, joined_members])
+        return apply_line_span_edits(
+            source,
+            [LineSpanEdit(cls_node.lineno, _stmt_end_lineno(cls_node), full)],
+            validate_syntax=validate_syntax,
+        )
+    if len(cls_node.body) == 1 and placeholder_checker.of(cls_node.body[0]):
+        p_st = cls_node.body[0]
+        return apply_line_span_edits(
+            source,
+            [LineSpanEdit(p_st.lineno, _stmt_end_lineno(p_st), joined_members)],
+            validate_syntax=validate_syntax,
+        )
+    src_lines = source.splitlines()
+    end_ln = _stmt_end_lineno(cls_node)
+    return apply_line_span_edits(
+        source,
+        [LineSpanEdit(end_ln, end_ln, f"{src_lines[end_ln - 1]}\n\n{joined_members}")],
+        validate_syntax=validate_syntax,
+    )
 
 
 @dataclass(frozen=True)
